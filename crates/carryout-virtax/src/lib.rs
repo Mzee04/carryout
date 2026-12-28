@@ -31,12 +31,58 @@ pub type Result<T> = std::result::Result<T, VirtaxError>;
 
 /// Connect to a Virtax cluster using `VIRTAX_API` and `VIRTAX_API_KEY` from the environment.
 pub async fn connect_from_env() -> Result<virtax::Client> {
-    if std::env::var("VIRTAX_API").map_or(true, |v| v.trim().is_empty()) {
-        return Err(VirtaxError::Config(
-            "VIRTAX_API environment variable is not set (example: https://api.cluster.example)"
-                .to_owned(),
-        ));
-    }
+    check_env()?;
     let client = virtax::Client::from_env().await?;
     Ok(client)
+}
+
+/// Check that both Virtax environment variables are present without
+/// connecting or revealing either value.
+pub fn check_env() -> Result<()> {
+    check_var(
+        "VIRTAX_API",
+        std::env::var("VIRTAX_API"),
+        "(example: https://api.cluster.example)",
+    )?;
+    check_var(
+        "VIRTAX_API_KEY",
+        std::env::var("VIRTAX_API_KEY"),
+        "(the API key for that Virtax cluster)",
+    )
+}
+
+fn check_var(
+    name: &str,
+    value: std::result::Result<String, std::env::VarError>,
+    hint: &str,
+) -> Result<()> {
+    match value {
+        Ok(v) if !v.trim().is_empty() => Ok(()),
+        Err(std::env::VarError::NotUnicode(_)) => Err(VirtaxError::Config(format!(
+            "{name} environment variable is not valid Unicode"
+        ))),
+        _ => Err(VirtaxError::Config(format!(
+            "{name} environment variable is not set or is empty {hint}"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_or_empty_credentials_name_the_variable() {
+        for name in ["VIRTAX_API", "VIRTAX_API_KEY"] {
+            for value in [
+                Err(std::env::VarError::NotPresent),
+                Ok(String::new()),
+                Ok("  ".to_owned()),
+            ] {
+                let e = check_var(name, value, "").unwrap_err().to_string();
+                assert!(e.contains(name), "{e}");
+            }
+            assert!(check_var(name, Ok("present".to_owned()), "").is_ok());
+        }
+    }
 }

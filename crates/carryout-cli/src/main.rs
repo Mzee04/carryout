@@ -9,12 +9,14 @@ use carryout_core::manifest::{QuiesceRecord, VirtaxPointMetadata};
 use carryout_core::quiesce::{LocalShellQuiesce, QuiesceConfig, with_quiesce};
 use carryout_core::server::{RestoreHttpServer, download_http_stream};
 use carryout_core::sparse::{create_synthetic_sparse_image, hash_file_blake3};
-use carryout_core::store::{BackupOptions, RepoStore};
-use carryout_virtax::capture::{capture_machine_point, point_disk_metadata};
+use carryout_core::store::{BackupOptions, RepoStore, check_zstd_level, source_size};
+use carryout_virtax::capture::{
+    capture_machine_point, check_disk_size, existing_point, point_disk_metadata,
+};
 use carryout_virtax::connect_from_env;
 use carryout_virtax::restore::restore_snapshot_to_virtax;
 use clap::{Parser, Subcommand};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -36,6 +38,33 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Capture a Virtax point with optional quiesce hooks. Export its disk, then use backup --virtax-point.
+    Capture {
+        /// Virtax machine ID (mch_...).
+        #[arg(long)]
+        virtax_machine: String,
+
+        /// Virtax disk block name (defaults to the first disk, usually 'boot').
+        #[arg(long)]
+        disk_block: Option<String>,
+
+        /// Name for the new Virtax point.
+        #[arg(long, default_value = "snapshot")]
+        name: String,
+
+        /// Before-capture shell command run inside the Virtax oci machine.
+        #[arg(long)]
+        pre_quiesce: Option<String>,
+
+        /// After-capture unquiesce shell command.
+        #[arg(long, requires = "pre_quiesce")]
+        post_quiesce: Option<String>,
+
+        /// Quiesce hook timeout in seconds.
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
+        quiesce_timeout_secs: u64,
+    },
+
     /// Back up a sparse disk image (optionally capturing a live Virtax point with a quiesce hook).
     Backup {
         /// Path to the Carryout content-addressed repository.
@@ -54,9 +83,18 @@ enum Commands {
         #[arg(long)]
         parent: Option<String>,
 
-        /// Optional Virtax machine ID (mch_...) to quiesce and capture an atomic Point before reading.
-        #[arg(long)]
+        /// Optional Virtax machine ID (mch_...) to capture a new Point immediately before reading --image.
+        /// Prefer 'capture' followed by 'backup --virtax-point' when you need to export the captured disk first.
+        #[arg(long, conflicts_with_all = ["virtax_point", "capture_record"])]
         virtax_machine: Option<String>,
+
+        /// Attach metadata from an existing Virtax Point (pnt_...) without capturing a new one.
+        #[arg(long, conflicts_with_all = ["capture_record", "pre_quiesce", "post_quiesce"])]
+        virtax_point: Option<String>,
+
+        /// JSON file saved by 'carryout capture --json'; keeps the point metadata and quiesce record.
+        #[arg(long, conflicts_with_all = ["pre_quiesce", "post_quiesce"])]
+        capture_record: Option<PathBuf>,
 
         /// Virtax disk block name on the captured Point (defaults to the first disk, usually 'boot').
         #[arg(long)]
@@ -66,16 +104,16 @@ enum Commands {
         #[arg(long)]
         pre_quiesce: Option<String>,
 
-        /// Optional after-capture unquiesce shell command (always runs even if capture fails).
-        #[arg(long)]
+        /// Optional after-capture unquiesce shell command (also runs if the pre-hook or capture fails).
+        #[arg(long, requires = "pre_quiesce")]
         post_quiesce: Option<String>,
 
         /// Quiesce hook timeout in seconds.
-        #[arg(long, default_value_t = 30)]
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
         quiesce_timeout_secs: u64,
 
         /// Zstd compression level (1..=19).
-        #[arg(long, default_value_t = 3)]
+        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(i32).range(1..=19))]
         zstd_level: i32,
     },
 
@@ -89,7 +127,7 @@ enum Commands {
         #[arg(long)]
         snapshot: String,
 
-        /// Local output file path (sparse restore).
+        /// Local output file path (sparse restore). Must not already exist.
         #[arg(long)]
         output: Option<PathBuf>,
 
@@ -113,7 +151,7 @@ enum Commands {
         #[arg(long)]
         advertise_url: Option<String>,
 
-        /// Optional one-time token required on the restore HTTP URL.
+        /// URL-safe token required on the restore HTTP URL. Generated randomly if omitted.
         #[arg(long)]
         token: Option<String>,
     },
@@ -143,7 +181,7 @@ enum Commands {
         size_mib: u64,
     },
 
-    /// Run a measured local throughput & cross-fork deduplication benchmark on real Linux sparse images.
+    /// Run a local throughput & deduplication benchmark on synthetic Linux sparse images (no Virtax cluster).
     Bench {
         /// Logical size of each sparse disk in MiB.
         #[arg(long, default_value_t = 256)]
@@ -169,6 +207,7 @@ enum Commands {
 
 #[derive(Debug, Serialize)]
 struct DemoReport {
+    mode: &'static str,
     logical_size_mib: u64,
     base_snapshot_id: String,
     first_fork_snapshot_id: String,
@@ -204,6 +243,7 @@ struct BenchForkResult {
 
 #[derive(Debug, Serialize)]
 struct BenchReport {
+    mode: &'static str,
     environment: EnvironmentInfo,
     config: BenchConfigReport,
     snapshots: Vec<BenchForkResult>,
@@ -235,24 +275,146 @@ struct BenchConfigReport {
     zstd_level: i32,
 }
 
+/// Saved output of a separate Virtax capture.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaptureRecord {
+    virtax: VirtaxPointMetadata,
+    quiesce: Option<QuiesceRecord>,
+}
+
+fn restore_token(token: Option<String>) -> Result<String> {
+    use std::fmt::Write as _;
+    use std::io::Read as _;
+    if let Some(token) = token {
+        if token.is_empty()
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            bail!("--token must contain only ASCII letters, digits, '-' or '_'");
+        }
+        return Ok(token);
+    }
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .context("generating a restore token; pass --token to supply one")?;
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        write!(out, "{b:02x}")?;
+    }
+    Ok(out)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Capture {
+            virtax_machine,
+            disk_block,
+            name,
+            pre_quiesce,
+            post_quiesce,
+            quiesce_timeout_secs,
+        } => {
+            carryout_virtax::check_env()
+                .context("checking Virtax credentials; local demo, bench, and file backups need no credentials")?;
+            let machine_id: virtax::MachineId = virtax_machine
+                .parse()
+                .context("parsing Virtax machine ID (expected mch_...)")?;
+            let client = connect_from_env()
+                .await
+                .context("connecting to Virtax control API")?;
+            let qcfg = pre_quiesce.map(|pre_command| QuiesceConfig {
+                pre_command,
+                post_command: post_quiesce,
+                timeout: Duration::from_secs(quiesce_timeout_secs),
+            });
+            let captured = capture_machine_point(&client, &machine_id, &name, qcfg.as_ref())
+                .await
+                .context("capturing Virtax point")?;
+            let meta = point_disk_metadata(&captured.point, disk_block.as_deref())?;
+            let record = CaptureRecord {
+                virtax: meta,
+                quiesce: captured.quiesce,
+            };
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&record)?);
+            } else {
+                let m = &record.virtax;
+                println!("Virtax point:  {}", m.point_id);
+                println!("Machine:       {}", m.machine_id);
+                println!(
+                    "Frozen disk:   {} (block '{}')",
+                    m.frozen_disk_id, m.disk_block_name
+                );
+                println!(
+                    "Export this disk to a raw image, then run: carryout backup --repo <REPO> --image <IMAGE> --virtax-point {}",
+                    m.point_id
+                );
+            }
+        }
+
         Commands::Backup {
             repo,
             image,
             name,
             parent,
             virtax_machine,
+            virtax_point,
+            capture_record,
             disk_block,
             pre_quiesce,
             post_quiesce,
             quiesce_timeout_secs,
             zstd_level,
         } => {
-            let store = RepoStore::open(&repo)?;
+            let uses_virtax =
+                virtax_machine.is_some() || virtax_point.is_some() || capture_record.is_some();
+            if uses_virtax {
+                carryout_virtax::check_env().context(
+                    "checking Virtax credentials; local demo, bench, and file backups need no credentials",
+                )?;
+            } else if disk_block.is_some() {
+                bail!(
+                    "--disk-block requires --virtax-machine, --virtax-point, or --capture-record"
+                );
+            }
+            let saved: Option<CaptureRecord> = match &capture_record {
+                Some(path) => {
+                    let bytes = std::fs::read(path)
+                        .with_context(|| format!("reading capture record {}", path.display()))?;
+                    Some(serde_json::from_slice(&bytes).context(
+                        "parsing capture record (expected output of 'carryout capture --json')",
+                    )?)
+                }
+                None => None,
+            };
+            if let Some(saved) = &saved
+                && let Some(block) = &disk_block
+                && block != &saved.virtax.disk_block_name
+            {
+                bail!(
+                    "--disk-block '{block}' differs from the capture record's block '{}'",
+                    saved.virtax.disk_block_name
+                );
+            }
+            check_zstd_level(zstd_level)?;
+            // Do not create a Virtax point or open a new repository for an unreadable source.
+            let image_size = source_size(&image)?;
+            let resolved_parent = if let Some(p) = &parent {
+                Some(
+                    RepoStore::open_existing(&repo)?
+                        .load_manifest(p)
+                        .with_context(|| format!("finding parent snapshot '{p}'"))?
+                        .id,
+                )
+            } else {
+                None
+            };
             let chunk_config = ChunkConfig {
                 zstd_level,
                 ..Default::default()
@@ -264,44 +426,103 @@ async fn main() -> Result<()> {
             });
 
             let (virtax_meta, quiesce_rec): (Option<VirtaxPointMetadata>, Option<QuiesceRecord>) =
-                if let Some(mch_str) = virtax_machine {
+                if uses_virtax {
+                    // Create the repository before touching the cluster, so an
+                    // unwritable path fails before a point is captured.
+                    let _ = RepoStore::open(&repo)?;
                     let client = connect_from_env()
                         .await
                         .context("connecting to Virtax control API")?;
-                    let machine_id: virtax::MachineId = mch_str
-                        .parse()
-                        .context("parsing Virtax machine ID (expected mch_...)")?;
-                    let captured =
-                        capture_machine_point(&client, &machine_id, &name, quiesce_cfg.as_ref())
-                            .await
-                            .context("capturing Virtax point")?;
-                    let meta = point_disk_metadata(&captured.point, disk_block.as_deref())?;
-                    (Some(meta), captured.quiesce)
-                } else if let Some(qcfg) = quiesce_cfg {
-                    let ((), rec) =
-                        with_quiesce(&LocalShellQuiesce, &qcfg, || async { Ok(()) }).await?;
-                    (None, Some(rec))
+                    let (point, record, saved_block) = if let Some(mch_str) = virtax_machine {
+                        let machine_id: virtax::MachineId = mch_str
+                            .parse()
+                            .context("parsing Virtax machine ID (expected mch_...)")?;
+                        let captured = capture_machine_point(
+                            &client,
+                            &machine_id,
+                            &name,
+                            quiesce_cfg.as_ref(),
+                        )
+                        .await
+                        .context("capturing Virtax point")?;
+                        (captured.point, captured.quiesce, None)
+                    } else if let Some(saved) = saved {
+                        let id: virtax::PointId = saved
+                            .virtax
+                            .point_id
+                            .parse()
+                            .context("parsing Virtax point ID")?;
+                        let point = existing_point(&client, &id).await?;
+                        (point, saved.quiesce, Some(saved.virtax.disk_block_name))
+                    } else {
+                        let id: virtax::PointId = virtax_point
+                            .as_deref()
+                            .unwrap_or_default()
+                            .parse()
+                            .context("parsing Virtax point ID (expected pnt_...)")?;
+                        (existing_point(&client, &id).await?, None, None)
+                    };
+                    let block = disk_block.as_deref().or(saved_block.as_deref());
+                    let meta = point_disk_metadata(&point, block)?;
+                    check_disk_size(&client, &point, &meta, image_size).await?;
+                    (Some(meta), record)
                 } else {
                     (None, None)
                 };
+            let virtax_used = virtax_meta.is_some();
+            let point_note = virtax_meta
+                .as_ref()
+                .map(|m| format!("Virtax point {} is retained", m.point_id));
 
-            let source_kind = if virtax_meta.is_some() {
-                "virtax-point".to_owned()
-            } else {
-                "local-sparse".to_owned()
+            let store = RepoStore::open(&repo)?;
+            let opts = BackupOptions {
+                name,
+                source_kind: if virtax_used {
+                    "virtax-point"
+                } else {
+                    "local-sparse"
+                }
+                .to_owned(),
+                parent_snapshot: resolved_parent,
+                chunk_config,
+                quiesce: quiesce_rec,
+                virtax: virtax_meta,
             };
 
-            let manifest = store.backup_file(
-                &image,
-                BackupOptions {
-                    name,
-                    source_kind,
-                    parent_snapshot: parent,
-                    chunk_config,
-                    quiesce: quiesce_rec,
-                    virtax: virtax_meta,
-                },
-            )?;
+            let manifest = if !virtax_used && let Some(qcfg) = quiesce_cfg {
+                // Local backups have no separate snapshot: keep the source
+                // quiesced until the entire image has been read and stored.
+                let mut stored_id = None;
+                let result = with_quiesce(&LocalShellQuiesce, &qcfg, || async {
+                    let stored = store.backup_file(&image, opts)?;
+                    stored_id = Some(stored.id.clone());
+                    Ok(stored)
+                })
+                .await;
+                let (stored, rec) = match result {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if let Some(id) = stored_id {
+                            store.discard_snapshot(&id)?;
+                        }
+                        return Err(e.into());
+                    }
+                };
+                let mut stored = stored;
+                if let Err(e) = store.record_quiesce(&mut stored, rec) {
+                    let _ = store.discard_snapshot(&stored.id);
+                    return Err(e.into());
+                }
+                stored
+            } else {
+                store.backup_file(&image, opts).map_err(|e| {
+                    let e = anyhow::Error::from(e);
+                    match &point_note {
+                        Some(note) => e.context(note.clone()),
+                        None => e,
+                    }
+                })?
+            };
 
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&manifest)?);
@@ -321,7 +542,27 @@ async fn main() -> Result<()> {
             advertise_url,
             token,
         } => {
-            let store = RepoStore::open(&repo)?;
+            let target_count = usize::from(out_path.is_some())
+                + usize::from(serve.is_some())
+                + usize::from(virtax_disk_name.is_some());
+            if target_count > 1 {
+                bail!(
+                    "choose only one of --output <PATH>, --serve <ADDR>, or --virtax-disk-name <NAME>"
+                );
+            }
+            let http = serve.is_some() || virtax_disk_name.is_some();
+            if token.is_some() && !http {
+                bail!("--token requires --serve or --virtax-disk-name");
+            }
+            if advertise_url.is_some() && virtax_disk_name.is_none() {
+                bail!("--advertise-url requires --virtax-disk-name");
+            }
+            let token = if http {
+                Some(restore_token(token)?)
+            } else {
+                None
+            };
+            let store = RepoStore::open_existing(&repo)?;
 
             if let Some(disk_name) = virtax_disk_name {
                 let advertise = advertise_url.ok_or_else(|| {
@@ -329,6 +570,7 @@ async fn main() -> Result<()> {
                         "--advertise-url is required with --virtax-disk-name (Virtax workers reject private/loopback URLs)"
                     )
                 })?;
+                carryout_virtax::restore::validate_public_advertise_url(&advertise)?;
                 let client = connect_from_env()
                     .await
                     .context("connecting to target Virtax cluster")?;
@@ -341,7 +583,7 @@ async fn main() -> Result<()> {
                         "disk_id": outcome.disk.id.to_string(),
                         "disk_name": outcome.disk.name,
                         "snapshot_id": outcome.snapshot_id,
-                        "advertised_url": outcome.advertised_url,
+                        "advertised_url": outcome.advertised_url.split('?').next().unwrap_or_default(),
                         "bytes_streamed": outcome.bytes_streamed,
                         "duration_ms": outcome.duration_ms,
                     });
@@ -359,14 +601,26 @@ async fn main() -> Result<()> {
                 }
             } else if let Some(bind_addr) = serve {
                 let server = RestoreHttpServer::start(store, &snapshot, bind_addr, token).await?;
-                println!("Serving snapshot '{snapshot}' at {}", server.local_url());
-                println!("Press Ctrl+C to stop.");
-                tokio::signal::ctrl_c().await?;
-                println!(
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({ "snapshot_id": snapshot, "url": server.local_url() })
+                    );
+                } else {
+                    println!("Serving snapshot '{snapshot}' at {}", server.local_url());
+                    println!("Press Ctrl+C to stop.");
+                }
+                wait_for_stop().await?;
+                let shutdown_text = format!(
                     "Shutting down (served {}, {} requests).",
                     output::format_bytes(server.bytes_served()),
                     server.requests_completed()
                 );
+                if cli.json {
+                    eprintln!("{shutdown_text}");
+                } else {
+                    println!("{shutdown_text}");
+                }
                 server.shutdown().await;
             } else if let Some(dest) = out_path {
                 let started = Instant::now();
@@ -399,7 +653,7 @@ async fn main() -> Result<()> {
         }
 
         Commands::List { repo } => {
-            let store = RepoStore::open(&repo)?;
+            let store = RepoStore::open_existing(&repo)?;
             let snapshots = store.list_snapshots()?;
             let summary = store.summary()?;
             if cli.json {
@@ -426,7 +680,7 @@ async fn main() -> Result<()> {
         }
 
         Commands::Verify { repo, snapshot } => {
-            let store = RepoStore::open(&repo)?;
+            let store = RepoStore::open_existing(&repo)?;
             let report = store.verify_snapshot(&snapshot)?;
             if cli.json {
                 let val = serde_json::json!({
@@ -494,22 +748,29 @@ fn synthetic_workload(len: usize, seed: u64) -> Vec<u8> {
 }
 
 async fn run_demo(size_mib: u64, json: bool) -> Result<()> {
-    let dir = std::env::temp_dir().join(format!("carryout-demo-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir)?;
+    let logical_size = mib_bytes(size_mib)?;
+    let base_extent_mib = (size_mib / 16).max(2);
+    let base_extent = usize::try_from(mib_bytes(base_extent_mib)?)?;
+    let off_b = (logical_size / 2) & !4095;
+    let off_delta = ((logical_size * 3) / 4) & !4095;
+    let delta_size = 1024 * 1024; // 1 MiB per fork
+    if base_extent as u64 > off_b
+        || off_b + base_extent as u64 > off_delta
+        || off_delta + delta_size as u64 > logical_size
+    {
+        bail!("demo --size-mib must be at least 8 (got {size_mib})");
+    }
+    let temp = tempfile::Builder::new()
+        .prefix("carryout-demo-")
+        .tempdir()?;
+    let dir = temp.path().to_path_buf();
 
     let repo = RepoStore::open(dir.join("repo"))?;
-    let logical_size = size_mib * 1024 * 1024;
-    let base_extent = ((size_mib / 16).max(2) as usize) * 1024 * 1024;
-    let delta_size = 1024 * 1024; // 1 MiB per fork
 
     let base_a = synthetic_workload(base_extent, 0x101);
     let base_b = synthetic_workload(base_extent, 0x202);
     let first_fork_delta = synthetic_workload(delta_size, 0xA01);
     let second_fork_delta = synthetic_workload(delta_size, 0xB02);
-
-    let off_b = (logical_size / 2) & !4095;
-    let off_delta = ((logical_size * 3) / 4) & !4095;
 
     let base_img = dir.join("base.raw");
     let first_fork_img = dir.join("fork-a.raw");
@@ -594,6 +855,7 @@ async fn run_demo(size_mib: u64, json: bool) -> Result<()> {
     let stream_mib_s = (streamed_bytes as f64 / (1024.0 * 1024.0)) / (stream_ms as f64 / 1000.0);
 
     let report = DemoReport {
+        mode: "local-synthetic",
         logical_size_mib: size_mib,
         base_snapshot_id: base_snap.id,
         first_fork_snapshot_id: first_fork_snap.id,
@@ -611,13 +873,13 @@ async fn run_demo(size_mib: u64, json: bool) -> Result<()> {
         byte_for_byte_blake3_match: exact_match,
     };
 
-    let _ = std::fs::remove_dir_all(&dir);
+    temp.close()?;
 
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        println!("Carryout 60-second zero-setup local proof");
-        println!("-----------------------------------------");
+        println!("Carryout local demo (synthetic sparse images; no Virtax cluster)");
+        println!("-----------------------------------------------------------------");
         println!(
             "3 sparse disks ({} MiB each = {} logical, {} allocated data)",
             size_mib,
@@ -641,7 +903,7 @@ async fn run_demo(size_mib: u64, json: bool) -> Result<()> {
             report.http_stream_mib_per_sec
         );
         println!(
-            "Byte-for-byte OK:  {} (BLAKE3 verified)",
+            "Byte-for-byte OK:  {} (BLAKE3 comparison)",
             report.byte_for_byte_blake3_match
         );
     }
@@ -660,24 +922,38 @@ async fn run_bench(
     zstd_level: i32,
     json: bool,
 ) -> Result<()> {
-    if data_mib + delta_mib >= size_mib {
+    check_zstd_level(zstd_level)?;
+    if data_mib < 2 || !data_mib.is_multiple_of(2) {
+        bail!("bench --data-mib must be an even number of at least 2 (got {data_mib})");
+    }
+    let total_data = data_mib
+        .checked_add(delta_mib)
+        .ok_or_else(|| anyhow::anyhow!("benchmark sizes are too large"))?;
+    if total_data >= size_mib {
+        bail!("size_mib ({size_mib}) must be greater than data_mib + delta_mib ({total_data})");
+    }
+    let logical_size = mib_bytes(size_mib)?;
+    let half_data = usize::try_from(mib_bytes(data_mib / 2)?)?;
+    let delta_bytes = usize::try_from(mib_bytes(delta_mib)?)?;
+    let second = (logical_size / 3) & !4095;
+    let third = (logical_size / 3 * 2 + (logical_size % 3) * 2 / 3) & !4095;
+    if half_data as u64 > second
+        || second + half_data as u64 > third
+        || third + delta_bytes as u64 > logical_size
+    {
         bail!(
-            "size_mib ({size_mib}) must be greater than data_mib + delta_mib ({})",
-            data_mib + delta_mib
+            "benchmark data does not fit without overlapping; increase --size-mib or reduce --data-mib/--delta-mib"
         );
     }
 
-    let dir = std::env::temp_dir().join(format!("carryout-bench-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir)?;
-
-    let repo = RepoStore::open(dir.join("repo"))?;
-    let logical_size = size_mib * 1024 * 1024;
-    let half_data = ((data_mib / 2).max(1) as usize) * 1024 * 1024;
-    let delta_bytes = (delta_mib as usize) * 1024 * 1024;
-
     let base_part1 = synthetic_workload(half_data, 0x1111);
     let base_part2 = synthetic_workload(half_data, 0x2222);
+    let temp = tempfile::Builder::new()
+        .prefix("carryout-bench-")
+        .tempdir()?;
+    let dir = temp.path().to_path_buf();
+
+    let repo = RepoStore::open(dir.join("repo"))?;
     let off_p2 = (logical_size / 3) & !4095;
     let off_delta = ((logical_size * 2) / 3) & !4095;
 
@@ -761,6 +1037,7 @@ async fn run_bench(
         .map_or_else(|_| "unknown".to_owned(), |s| s.trim().to_owned());
 
     let report = BenchReport {
+        mode: "local-synthetic",
         environment: EnvironmentInfo {
             os: std::env::consts::OS.to_owned(),
             arch: std::env::consts::ARCH.to_owned(),
@@ -786,13 +1063,16 @@ async fn run_bench(
         verified_blake3: verified,
     };
 
-    let _ = std::fs::remove_dir_all(&dir);
+    temp.close()?;
 
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         println!(
-            "Carryout Benchmark ({} {} kernel {}, {} vCPUs)",
+            "Carryout local benchmark: synthetic sparse images, localhost HTTP, no Virtax cluster"
+        );
+        println!(
+            "Environment ({} {} kernel {}, {} vCPUs)",
             report.environment.os,
             report.environment.arch,
             report.environment.kernel,
@@ -835,6 +1115,27 @@ async fn run_bench(
     if !verified {
         bail!("benchmark HTTP restore BLAKE3 verification failed");
     }
+    Ok(())
+}
+
+fn mib_bytes(mib: u64) -> Result<u64> {
+    // Leave room for the multiplication by three used to place synthetic data.
+    mib.checked_mul(1024 * 1024)
+        .filter(|v| *v <= u64::MAX / 3)
+        .ok_or_else(|| anyhow::anyhow!("size is too large: {mib} MiB"))
+}
+
+async fn wait_for_stop() -> Result<()> {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            r = tokio::signal::ctrl_c() => r?,
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await?;
     Ok(())
 }
 

@@ -1,94 +1,100 @@
 # Carryout
 
-**Offsite incremental backup and cross-cluster streaming restore for [Virtax](https://github.com/boxd-sh/virtax) points and disks.**
+**Offsite deduplicated backup and streaming restore of [Virtax](https://github.com/boxd-sh/virtax) disks.**
 
-Built in Rust for the **Virtax Holiday Hackathon (Dec 21, 2026 – Jan 2, 2027)**. Every line in this repository was written from scratch during the hackathon.
+Built in Rust for the **Virtax Holiday Hackathon (Dec 21, 2026 – Jan 2, 2027)**. Carryout was written from scratch during the hackathon; its dependencies are used under their own licenses.
 
----
+> **Status:** Carryout has been tested locally with files and localhost HTTP. It compiles against ```virtax``` 0.1.25, but the full workflow has **not yet been run against a live Virtax cluster**. Virtax 0.1.25 has no control-API call to download a point's disk, so the operator must export the raw disk image between capture and backup.
 
 ## Why Carryout?
 
-Virtax gives you instant in-cluster copy-on-write snapshots (`Point`) and disk clones (`vx disk copy`) backed by the cluster's NVMe-oF or bucket pool. What Virtax does **not** ship out of the box is:
+Virtax provides copy-on-write snapshots (```Point```) and disk copies (```vx disk copy```) inside a cluster. Carryout adds:
 
-1. **Offsite, content-addressed incremental backups** of VM disks that survive total pool or cluster loss.
-2. **Application-consistent capture** via a before-capture DB/FS quiesce hook inside running `oci` machines (`Inside/Exec`), with guaranteed after-capture unquiesce.
-3. **Cross-fork deduplication** across Virtax points and forks derived from the same base disk.
-4. **Zero-temp-file cross-cluster restore** that streams a raw disk image straight into a target Virtax cluster's `disk from-url` API.
+1. **Backups stored outside the cluster**, in a directory you copy to separate storage, so losing the cluster does not lose the backup.
+2. **Quiesce hooks** inside running ```oci``` machines (Virtax exec), with an unquiesce hook that also runs when the first hook or the capture fails.
+3. **Content-based deduplication** across related disks. Every backup reads the whole input's allocated data and stores only chunks the repository does not already have.
+4. **Streaming restore into another cluster**, which serves decompressed disk bytes directly to Virtax ```disk from-url```.
 
----
+Only disk contents are backed up. Carryout does not save or restore the memory of a Virtax point.
 
-## Architecture
+## Local quickstart (no Virtax needed)
 
-```text
-Source Virtax Cluster (or local sparse disk)
-  │
-  ├─ 1. Optional pre-capture quiesce hook (Inside/Exec: sync / fsfreeze / DB checkpoint)
-  ├─ 2. Atomic Virtax Point capture (MachineHandle::capture -> PointHandle::ready)
-  ├─ 3. Guaranteed post-capture unquiesce hook (runs even if capture fails)
-  │
-  ▼
-carryout-core (Rust)
-  ├─ Linux SEEK_DATA / SEEK_HOLE sparse extent scanner (skips unallocated holes)
-  ├─ FastCDC v2020 content-defined chunking (16 KiB min / 64 KiB avg / 256 KiB max)
-  ├─ BLAKE3 content addressing + all-zero chunk collapsing + zstd compression
-  └─ Atomic content-addressed store: chunks/<hh>/<blake3>.zst + manifests/<id>.json
-  │
-  ▼
-Streaming HTTP/1.1 Restore Server (O(1) RAM, zero temp files)
-  ├─ Supports HEAD, GET, Content-Length, Accept-Ranges: bytes, Range: bytes=start-end
-  ├─ Replays holes from a static 64 KiB zero buffer & decompresses+verifies chunks on the fly
-  └─ Target Virtax cluster pulls directly via client.disks().from_url(public_url).wait()
-```
-
-### Workspace Crates
-
-| Crate | Purpose |
-| --- | --- |
-| `crates/carryout-core` | `SEEK_DATA`/`SEEK_HOLE` scanner, FastCDC + BLAKE3 + zstd chunk store, quiesce lifecycle wrapper, and streaming HTTP/1.1 restore server |
-| `crates/carryout-virtax` | Direct integration with the official `virtax = "0.1.25"` Rust SDK (`Client::from_env`, `MachineHandle::exec`, `MachineHandle::capture`, `PointHandle::ready`, `Disks::from_url`) |
-| `crates/carryout-cli` | `carryout` binary (`backup`, `restore`, `list`, `verify`, `demo`, `bench`) with human-readable and `--json` output |
-
----
-
-## Cold-Boot Quickstart (Zero Setup, < 60 Seconds)
-
-No Virtax cluster is needed to verify the sparse scanner, quiesce hooks, cross-fork dedupe, and HTTP/1.1 streaming restore end to end:
+Requires Linux and Rust 1.100 or later.
 
 ```bash
-# 1. Build and run all unit + integration tests
-cargo test --workspace
+git clone https://github.com/Mzee04/carryout.git
+cd carryout
+cargo build --release --locked
 
-# 2. Run the 60-second zero-setup local proof (base + 2 forks, quiesce hook,
-#    cross-fork dedupe, HTTP/1.1 streaming restore, byte-for-byte BLAKE3 check)
-cargo run --release --bin carryout -- demo --size-mib 64
+# Demo: synthetic base disk + 2 forks, local quiesce hooks, deduplication,
+# and a verified HTTP restore over localhost
+./target/release/carryout demo --size-mib 64
 
-# 3. Run the measured local benchmark
-cargo run --release --bin carryout -- bench --size-mib 256 --data-mib 32 --forks 3 --delta-mib 4
+# Back up, list, verify, and restore your own raw disk image
+./target/release/carryout backup  --repo ./repo --image ./disk.raw --name snap-1
+./target/release/carryout list    --repo ./repo
+./target/release/carryout verify  --repo ./repo --snapshot snap-1
+./target/release/carryout restore --repo ./repo --snapshot snap-1 --output ./restored.raw
 ```
 
----
+The first build downloads and compiles dependencies, so it takes longer than the demo itself. Run ```cargo test --workspace --locked``` for the test suite and ```./target/release/carryout --help``` for all commands.
 
-## Using Carryout with a Live Virtax Cluster
+To try it without a disk image, create a small sparse one:
 
-Carryout reads cluster credentials from the same environment variables as `vx` (`VIRTAX_API` and `VIRTAX_API_KEY`).
+```bash
+truncate -s 64M disk.raw
+printf 'hello carryout\n' | dd of=disk.raw conv=notrunc status=none
+```
 
-### 1. Quiesce, capture a Virtax Point, and back up a disk image
+Local restore never overwrites an existing file. It writes a temporary file beside the destination, verifies it, and only then moves it into place.
+
+Local backups can run hooks around the backup. The image is read between the two hooks:
+
+```bash
+./target/release/carryout backup --repo ./repo --image ./disk.raw --name snap-2 \
+  --pre-quiesce "sync" --post-quiesce "echo done"
+```
+
+## Using Carryout with a Virtax cluster
+
+Set both variables. If either is missing, Virtax commands exit with an error naming it.
 
 ```bash
 export VIRTAX_API="https://api.cluster-a.example"
 export VIRTAX_API_KEY="<your-api-key>"
-
-carryout backup \
-  --repo /var/backups/carryout \
-  --virtax-machine mch_0123456789abcdef \
-  --disk-block boot \
-  --image /path/to/frozen-disk.raw \
-  --name web-prod-daily \
-  --pre-quiesce "sync && fsfreeze -f /data" \
-  --post-quiesce "fsfreeze -u /data"
+export PATH="$PWD/target/release:$PATH"
 ```
 
-### 2. Cross-cluster streaming restore into Virtax `disk from-url`
+### 1. Capture a point
+
+```bash
+carryout capture \
+  --virtax-machine mch_0123456789abcdef \
+  --disk-block boot \
+  --name web-prod-daily \
+  --pre-quiesce "sync" \
+  --json > capture.json
+```
+
+This runs the pre-hook inside the machine, captures a point, runs the post-hook if one is given, and waits for the point to be ready. Hooks run only in running ```oci``` machines. On any hook you write, make the post-hook safe to run even if the pre-hook failed partway through. Freeze a data filesystem only if that is necessary; freezing the wrong filesystem can stall the machine.
+
+### 2. Export the disk and back it up
+
+Obtain a raw copy of the frozen disk ID printed in ```capture.json```. How to get those bytes depends on your cluster: Virtax 0.1.25 does not provide a disk download call. Keep the image unchanged while backing it up.
+
+```bash
+carryout backup \
+  --repo /var/backups/carryout \
+  --image /path/to/frozen-disk.raw \
+  --capture-record capture.json \
+  --name web-prod-daily
+```
+
+Instead of ```--capture-record```, use ```--virtax-point pnt_...``` for a point captured with ```vx```. ```backup --virtax-machine ...``` still captures a new point and immediately reads ```--image```; use it only if that image already contains the data you intend to store. Carryout checks that the image and the Virtax disk have the same size, but it cannot check that their contents match.
+
+Copy ```/var/backups/carryout``` to storage separate from the cluster to make the backup offsite. Carryout does not upload it anywhere itself.
+
+### 3. Restore into a target cluster
 
 ```bash
 export VIRTAX_API="https://api.cluster-b.example"
@@ -99,71 +105,90 @@ carryout restore \
   --snapshot web-prod-daily \
   --virtax-disk-name web-prod-restored \
   --bind 0.0.0.0:8080 \
-  --advertise-url https://restore.example.com \
-  --token "$(openssl rand -hex 16)"
+  --advertise-url https://restore.example.com
 ```
 
-Carryout binds the streaming HTTP/1.1 server on `--bind`, calls `client.disks().from_url(advertise_url + ...).wait()` on the target cluster, streams the raw image directly from compressed chunks and zero-filled holes, and shuts the server down as soon as the disk reaches `DiskState::Ready`.
+Carryout verifies the snapshot, generates a random token for the restore URL, and serves the raw image. The target cluster's workers must be able to reach ```--advertise-url```, which must route to ```--bind```. Use an HTTPS reverse proxy to protect the disk and token in transit. Carryout stops the server when the target disk finishes or fails.
 
-### 3. Local sparse backup, inspect, verify, and restore
+To serve a snapshot yourself, use ```carryout restore --repo ./repo --snapshot snap-1 --serve 127.0.0.1:8080```. It prints the URL, including the token.
+
+## Architecture
+
+```text
+source image or Linux block device (optionally with Virtax point metadata)
+  │
+  ▼
+carryout-core
+  ├─ Linux SEEK_DATA / SEEK_HOLE scan for regular files
+  ├─ FastCDC content-defined chunks (16 KiB min / 64 KiB avg / 256 KiB max)
+  ├─ BLAKE3 hashes, zero-chunk collapsing, zstd compression
+  └─ chunks/<hh>/<blake3>.zst + manifests/<id>.json
+  │
+  ├─ local restore to a new sparse file
+  └─ HTTP/1.1 stream (GET, HEAD, single byte ranges) ──► Virtax Disks::from_url
+```
+
+| Crate | Purpose |
+| --- | --- |
+| ```crates/carryout-core``` | Sparse reading, chunk storage, quiesce hooks, restore server |
+| ```crates/carryout-virtax``` | Integration with the official ```virtax``` 0.1.25 Rust SDK |
+| ```crates/carryout-cli``` | ```carryout``` command: ```capture```, ```backup```, ```restore```, ```list```, ```verify```, ```demo```, ```bench```; add ```--json``` for JSON output |
+
+## Local benchmarks (synthetic data, no Virtax cluster)
+
+These benchmarks generate mostly sparse disk images. Each fork repeats the base data and adds a small amount of new data. Of the written pages, 60% repeat a short text pattern and 40% are pseudorandom. **These are not measurements of real VM disks or of Virtax**, and the reduction ratios mainly come from the large empty regions.
+
+- **Stored compressed:** the sum of unique compressed chunk sizes referenced by the snapshots. It excludes filesystem allocation overhead and manifest files.
+- **Restore:** one snapshot streamed over localhost HTTP to a file, including hashing the received bytes and syncing the output file.
+- Environment: Linux ```x86_64```, kernel ```6.12.115+```, 8 vCPUs, release build, local ext4, zstd level 3.
+
+### Run A
 
 ```bash
-carryout backup --repo ./repo --image ./disk.raw --name snap-1 --pre-quiesce "sync"
-carryout list   --repo ./repo
-carryout verify --repo ./repo --snapshot snap-1
-carryout restore --repo ./repo --snapshot snap-1 --output ./restored.raw --verify
+./target/release/carryout bench --size-mib 256 --data-mib 32 --forks 3 --delta-mib 4
 ```
 
----
+| Snapshot | Logical | Allocated data | New compressed | Deduped raw | Time | Data throughput |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `base` | 256.00 MiB | 32.00 MiB | 12.95 MiB | 0 B | 276 ms | 115.9 MiB/s |
+| `fork-1` | 256.00 MiB | 36.00 MiB | 1.62 MiB | 32.00 MiB | 119 ms | 302.5 MiB/s |
+| `fork-2` | 256.00 MiB | 36.00 MiB | 1.62 MiB | 32.00 MiB | 105 ms | 342.9 MiB/s |
+| `fork-3` | 256.00 MiB | 36.00 MiB | 1.62 MiB | 32.00 MiB | 111 ms | 324.3 MiB/s |
 
-## Measured Benchmarks (Real Runs Only)
+- **Stored compressed:** 17.80 MiB for 1.00 GiB logical (57.54×), or 140.00 MiB allocated data (7.87×).
+- **Restore of fork-3:** 256.00 MiB in 427 ms (599.5 MiB/s); BLAKE3 matched the original.
 
-**Environment:** Linux `x86_64`, kernel `6.12.115+`, 8 vCPUs, release build (`cargo build --release`), local ext4/virtual disk, zstd level 3, FastCDC 16 KiB / 64 KiB / 256 KiB. Workload mixes 60% structured ext4/DB-like pages and 40% high-entropy blocks inside sparse raw disk images.
+### Run B
 
-### Run A: 4 × 256 MiB sparse disks (1.00 GiB logical, 32 MiB base + 3 forks × 4 MiB delta)
+```bash
+./target/release/carryout bench --size-mib 1024 --data-mib 64 --forks 3 --delta-mib 8
+```
 
-| Snapshot | Logical | Allocated Data | New Compressed | Deduped Raw | Time | Logical Throughput | Data Throughput |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `base` | 256.00 MiB | 32.00 MiB | 12.95 MiB | 0 B | 210 ms | 1,219.0 MiB/s | 152.4 MiB/s |
-| `fork-1` | 256.00 MiB | 36.00 MiB | 1.62 MiB | 32.00 MiB | 111 ms | 2,306.3 MiB/s | 324.3 MiB/s |
-| `fork-2` | 256.00 MiB | 36.00 MiB | 1.62 MiB | 32.00 MiB | 105 ms | 2,438.1 MiB/s | 342.9 MiB/s |
-| `fork-3` | 256.00 MiB | 36.00 MiB | 1.62 MiB | 32.00 MiB | 113 ms | 2,265.5 MiB/s | 318.6 MiB/s |
+| Snapshot | Logical | Allocated data | New compressed | Deduped raw | Time | Data throughput |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `base` | 1.00 GiB | 64.00 MiB | 25.90 MiB | 0 B | 632 ms | 101.3 MiB/s |
+| `fork-1` | 1.00 GiB | 72.00 MiB | 3.23 MiB | 64.00 MiB | 315 ms | 228.6 MiB/s |
+| `fork-2` | 1.00 GiB | 72.00 MiB | 3.23 MiB | 64.00 MiB | 302 ms | 238.4 MiB/s |
+| `fork-3` | 1.00 GiB | 72.00 MiB | 3.23 MiB | 64.00 MiB | 307 ms | 234.5 MiB/s |
 
-- **Total stored on disk:** **17.80 MiB** for **1.00 GiB** logical (**57.54×** overall reduction; **7.87×** on 140 MiB allocated data).
-- **HTTP/1.1 streaming restore (`fork-3`):** **256.00 MiB in 434 ms (589.9 MiB/s)**, byte-for-byte BLAKE3 verified.
+- **Stored compressed:** 35.60 MiB for 4.00 GiB logical (115.06×), or 280.00 MiB allocated data (7.87×).
+- **Restore of fork-3:** 1.00 GiB in 1,633 ms (627.1 MiB/s); BLAKE3 matched the original.
 
-### Run B: 4 × 1 GiB sparse disks (4.00 GiB logical, 64 MiB base + 3 forks × 8 MiB delta)
+## Honest limits
 
-| Snapshot | Logical | Allocated Data | New Compressed | Deduped Raw | Time | Logical Throughput | Data Throughput |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `base` | 1.00 GiB | 64.00 MiB | 25.90 MiB | 0 B | 556 ms | 1,841.7 MiB/s | 115.1 MiB/s |
-| `fork-1` | 1.00 GiB | 72.00 MiB | 3.23 MiB | 64.00 MiB | 298 ms | 3,436.2 MiB/s | 241.6 MiB/s |
-| `fork-2` | 1.00 GiB | 72.00 MiB | 3.23 MiB | 64.00 MiB | 289 ms | 3,543.3 MiB/s | 249.1 MiB/s |
-| `fork-3` | 1.00 GiB | 72.00 MiB | 3.23 MiB | 64.00 MiB | 299 ms | 3,424.7 MiB/s | 240.8 MiB/s |
+1. **No live cluster test yet.** A live Virtax cluster needs a Linux host with KVM and kernel 6.17 or later. CI runs only the local tests, demo, and a small benchmark on Ubuntu.
+2. **Manual disk export.** As described above, Carryout does not extract disk bytes from Virtax. Nothing links the bytes of ```--image``` to the captured point beyond the size check.
+3. **Restored disks only.** Virtax ```disk from-url``` creates a raw block disk. Carryout keeps source metadata (machine kind, CPUs, memory, labels, tags, block name) in its manifest, but does not recreate the machine, restore memory, or write OCI boot metadata. A restored OCI disk therefore cannot be assumed to boot as an ```oci``` machine; use a restored ```efi``` image to boot, or attach the disk as data.
+4. **Public restore URL.** Virtax workers fetch ```from-url``` images only from public addresses. Carryout rejects obvious local and private addresses and ```localhost``` names before calling Virtax; DNS names are checked by Virtax itself.
+5. **No encryption.** Chunks are compressed, not encrypted. Manifests also store source paths and hook commands, so do not put secrets in hook commands. New repositories, chunk files, and restored files are created with owner-only permissions on Unix; existing repository directory permissions are not changed. Encrypt offsite storage separately.
+6. **No retention or cleanup.** Carryout cannot delete old snapshots or remove unused chunks.
+7. **Interrupted hooks.** Unquiesce runs after ordinary errors and hook timeouts. It is not guaranteed if Carryout itself is killed or the host fails.
+8. **Concurrent changes.** Carryout rejects a regular input file if its size or modification time changes during backup. Still, supply a frozen disk or an image that nothing else writes to; changes to a block device are not detected.
+9. **Captured points remain in Virtax.** Carryout does not remove the points it captures, and a failed import can leave a failed disk in the target cluster. Remove unneeded ones with ```vx```.
 
-- **Total stored on disk:** **35.60 MiB** for **4.00 GiB** logical (**115.06×** overall reduction; **7.87×** on 280 MiB allocated data).
-- **HTTP/1.1 streaming restore (`fork-3`):** **1.00 GiB in 1,451 ms (705.7 MiB/s)**, byte-for-byte BLAKE3 verified.
+## CI
 
----
-
-## Honest Limits & Current Scope
-
-1. **Tested locally vs. live Virtax cluster:** All unit tests, integration tests, `demo`, and `bench` numbers above were measured on a standalone Linux host (and verified in GitHub Actions on `ubuntu-26.04`). The `carryout-virtax` crate compiles and links against `virtax = "0.1.25"`, but live cluster end-to-end benchmarks require a KVM host with Linux kernel `>= 6.17` running a Virtax cluster.
-2. **Public URL requirement for `disk from-url`:** Per Virtax's storage rules, workers fetch `from-url` images **only from public addresses** and reject loopback or RFC1918 private IPs. `carryout restore --virtax-disk-name` validates `--advertise-url` up front so you fail fast instead of waiting on a failed disk.
-3. **Raw disk vs. OCI boot metadata:** Virtax `disk from-url` produces a raw block disk (bootable by `efi` machines or attachable as a data block to `oci` machines). Carryout preserves the source Point's metadata (machine kind, CPUs, memory, labels, tags, block name) in the snapshot manifest, but does not synthesize a new OCI `ImageSays` boot record.
-4. **Disk extraction path on live clusters:** Virtax's control API does not currently expose a raw block-read RPC for frozen pool layers; on a live cluster, `carryout backup --virtax-machine` quiesces and captures the atomic Point via the control API and reads the exported/attached block device or sparse image path passed to `--image`.
-5. **Encryption at rest:** Chunks are currently BLAKE3-verified and zstd-compressed in plaintext. Authenticated encryption (e.g. XChaCha20-Poly1305 per chunk) is a straightforward next step.
-
----
-
-## CI Verification
-
-GitHub Actions (`.github/workflows/ci.yml`) runs on `ubuntu-26.04` on every push and pull request:
-- `cargo fmt --all -- --check`
-- `cargo clippy --workspace --all-targets -- -D warnings`
-- `cargo test --workspace`
-- `carryout demo --size-mib 64 --json`
-- `carryout bench --size-mib 64 --forks 2 --json`
+GitHub Actions (```.github/workflows/ci.yml```) runs on ```ubuntu-26.04``` for pushes to ```main``` and pull requests: ```cargo fmt --all -- --check```, ```cargo clippy --workspace --all-targets -- -D warnings```, ```cargo test --workspace```, a 64 MiB ```demo```, and a small ```bench```.
 
 ## License
 

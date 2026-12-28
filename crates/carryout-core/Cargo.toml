@@ -2,6 +2,7 @@
 name = "carryout-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
@@ -18,7 +19,6 @@ thiserror.workspace = true
 tokio.workspace = true
 zstd.workspace = true
 
-[dev-dependencies]
 tempfile.workspace = true
 
 [lints]

@@ -32,7 +32,29 @@ pub struct SparseLayout {
 /// Falls back cleanly to a single `Data` extent covering the whole file if the
 /// underlying filesystem or platform does not support `SEEK_DATA`/`SEEK_HOLE`.
 pub fn scan_sparse_extents(file: &File) -> Result<SparseLayout> {
-    let logical_size = file.metadata()?.len();
+    let logical_size = image_size(file)?;
+
+    // Read block devices completely and collapse zero chunks later.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if file.metadata()?.file_type().is_block_device() {
+            return Ok(SparseLayout {
+                logical_size,
+                data_bytes: logical_size,
+                hole_bytes: 0,
+                extents: if logical_size == 0 {
+                    Vec::new()
+                } else {
+                    vec![FileExtent::Data {
+                        offset: 0,
+                        len: logical_size,
+                    }]
+                },
+                used_seek_data: false,
+            });
+        }
+    }
     if logical_size == 0 {
         return Ok(SparseLayout {
             logical_size: 0,
@@ -62,6 +84,36 @@ pub fn scan_sparse_extents(file: &File) -> Result<SparseLayout> {
         }],
         used_seek_data: false,
     })
+}
+
+/// Get the size of an image, including Linux block devices, whose metadata
+/// reports a length of zero.
+pub fn image_size(file: &File) -> Result<u64> {
+    let metadata = file.metadata()?;
+    if metadata.file_type().is_file() {
+        return Ok(metadata.len());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::FileTypeExt;
+        if metadata.file_type().is_block_device() {
+            let fd = file.as_raw_fd();
+            // SAFETY: fd belongs to the open file, which outlives these calls.
+            let end = unsafe { libc::lseek(fd, 0, libc::SEEK_END) };
+            if end < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            // SAFETY: same open file descriptor as above.
+            if unsafe { libc::lseek(fd, 0, libc::SEEK_SET) } < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            return Ok(end.cast_unsigned());
+        }
+    }
+    Err(crate::CoreError::InvalidArgument(
+        "source must be a regular raw image file or a Linux block device".to_owned(),
+    ))
 }
 
 #[cfg(target_os = "linux")]

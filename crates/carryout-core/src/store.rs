@@ -71,8 +71,21 @@ impl RepoStore {
     /// Open or initialize a Carryout repository at `root`.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
-        fs::create_dir_all(root.join("chunks"))?;
-        fs::create_dir_all(root.join("manifests"))?;
+        for dir in [&root, &root.join("chunks"), &root.join("manifests")] {
+            create_private_dir(dir)?;
+        }
+        Ok(Self { root })
+    }
+
+    /// Open an existing repository without creating one for a mistyped path.
+    pub fn open_existing(root: impl Into<PathBuf>) -> Result<Self> {
+        let root = root.into();
+        if !root.join("chunks").is_dir() || !root.join("manifests").is_dir() {
+            return Err(CoreError::InvalidArgument(format!(
+                "{} is not an existing Carryout repository",
+                root.display()
+            )));
+        }
         Ok(Self { root })
     }
 
@@ -81,7 +94,7 @@ impl RepoStore {
     }
 
     pub fn chunk_path(&self, blake3_hex: &str) -> PathBuf {
-        let prefix = &blake3_hex[..2.min(blake3_hex.len())];
+        let prefix = blake3_hex.get(..2).unwrap_or("invalid");
         self.root
             .join("chunks")
             .join(prefix)
@@ -97,7 +110,14 @@ impl RepoStore {
     /// Back up a sparse raw disk image at `source` into the repository.
     pub fn backup_file(&self, source: &Path, opts: BackupOptions) -> Result<SnapshotManifest> {
         let started = Instant::now();
-        let mut file = File::open(source)?;
+        check_zstd_level(opts.chunk_config.zstd_level)?;
+        let mut file = File::open(source).map_err(|e| {
+            CoreError::Io(std::io::Error::new(
+                e.kind(),
+                format!("{}: {e}", source.display()),
+            ))
+        })?;
+        let before = file.metadata()?;
         let layout = scan_sparse_extents(&file)?;
 
         let mut entries: Vec<ExtentEntry> = Vec::new();
@@ -178,6 +198,16 @@ impl RepoStore {
             }
         }
 
+        if before.file_type().is_file() {
+            let after = file.metadata()?;
+            if before.len() != after.len() || before.modified()? != after.modified()? {
+                return Err(CoreError::InvalidArgument(format!(
+                    "{} changed during backup; no snapshot was saved",
+                    source.display()
+                )));
+            }
+        }
+
         let duration_ms = started.elapsed().as_millis().max(1) as u64;
         let duration_secs = duration_ms as f64 / 1000.0;
         let throughput_mib_per_sec =
@@ -236,27 +266,28 @@ impl RepoStore {
     }
 
     fn write_chunk_atomic(path: &Path, compressed: &[u8]) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-        let mut f = File::create(&tmp)?;
-        f.write_all(compressed)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, path)?;
-        Ok(())
+        write_private_atomic(path, compressed)
     }
 
     fn save_manifest(&self, manifest: &SnapshotManifest) -> Result<()> {
         let path = self.manifest_path(&manifest.id);
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
         let json = serde_json::to_vec_pretty(manifest)?;
-        let mut f = File::create(&tmp)?;
-        f.write_all(&json)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, path)?;
+        write_private_atomic(&path, &json)
+    }
+
+    /// Add the completed local quiesce record to a newly stored snapshot.
+    pub fn record_quiesce(
+        &self,
+        manifest: &mut SnapshotManifest,
+        record: QuiesceRecord,
+    ) -> Result<()> {
+        manifest.quiesce = Some(record);
+        self.save_manifest(manifest)
+    }
+
+    /// Remove the manifest of a snapshot that could not be completed.
+    pub fn discard_snapshot(&self, id: &str) -> Result<()> {
+        fs::remove_file(self.manifest_path(id))?;
         Ok(())
     }
 
@@ -322,12 +353,24 @@ impl RepoStore {
         verify_full_hash: bool,
     ) -> Result<SnapshotManifest> {
         let manifest = self.load_manifest(snapshot_id)?;
-        if let Some(parent) = dest.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
+        let exists_error = || {
+            CoreError::InvalidArgument(format!(
+                "restore destination {} already exists; choose a new output path",
+                dest.display()
+            ))
+        };
+        match fs::symlink_metadata(dest) {
+            Ok(_) => return Err(exists_error()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
-        let mut file = File::create(dest)?;
+        let parent = match dest.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        fs::create_dir_all(parent)?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        let file = temp.as_file_mut();
         file.set_len(manifest.logical_size)?;
 
         for entry in &manifest.entries {
@@ -354,10 +397,9 @@ impl RepoStore {
             }
         }
         file.sync_all()?;
-        drop(file);
 
         if verify_full_hash {
-            let actual = hash_file_blake3(dest)?;
+            let actual = hash_file_blake3(temp.path())?;
             if actual != manifest.image_blake3 {
                 return Err(CoreError::ImageCorrupted {
                     expected: manifest.image_blake3,
@@ -365,6 +407,14 @@ impl RepoStore {
                 });
             }
         }
+
+        temp.persist_noclobber(dest).map_err(|e| {
+            if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+                exists_error()
+            } else {
+                CoreError::Io(e.error)
+            }
+        })?;
 
         Ok(manifest)
     }
@@ -472,4 +522,48 @@ fn hash_zeros(hasher: &mut blake3::Hasher, mut remaining: u64, zero_buf: &[u8]) 
         hasher.update(&zero_buf[..n]);
         remaining -= n as u64;
     }
+}
+
+/// Check that a compression level is in the supported range.
+pub fn check_zstd_level(level: i32) -> Result<()> {
+    if (1..=19).contains(&level) {
+        Ok(())
+    } else {
+        Err(CoreError::InvalidArgument(format!(
+            "zstd level must be between 1 and 19, got {level}"
+        )))
+    }
+}
+
+fn create_private_dir(dir: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)?;
+    Ok(())
+}
+
+fn write_private_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    create_private_dir(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(data)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| CoreError::Io(e.error))?;
+    Ok(())
+}
+
+/// Return the byte size of a regular image file or a Linux block device.
+pub fn source_size(source: &Path) -> Result<u64> {
+    let file = File::open(source).map_err(|e| {
+        CoreError::Io(std::io::Error::new(
+            e.kind(),
+            format!("{}: {e}", source.display()),
+        ))
+    })?;
+    crate::sparse::image_size(&file)
 }

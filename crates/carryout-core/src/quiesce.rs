@@ -38,16 +38,33 @@ impl QuiesceRunner for LocalShellQuiesce {
     ) -> Pin<Box<dyn Future<Output = Result<HookExecResult>> + Send + 'a>> {
         Box::pin(async move {
             let start = Instant::now();
-            let fut = Command::new("sh").arg("-c").arg(command).output();
-            let output = tokio::time::timeout(timeout, fut)
-                .await
-                .map_err(|_| {
-                    CoreError::QuiesceFailed(format!(
-                        "command timed out after {}s: {command}",
-                        timeout.as_secs()
-                    ))
-                })?
-                .map_err(CoreError::Io)?;
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c")
+                .arg(command)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            #[cfg(unix)]
+            cmd.process_group(0);
+            let child = cmd.spawn().map_err(CoreError::Io)?;
+            let pid = child.id();
+            let Ok(result) = tokio::time::timeout(timeout, child.wait_with_output()).await else {
+                #[cfg(unix)]
+                if let Some(pid) = pid.and_then(|p| i32::try_from(p).ok()) {
+                    // SAFETY: the child started its own process group with this id.
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                    }
+                }
+                #[cfg(not(unix))]
+                let _ = pid;
+                return Err(CoreError::QuiesceFailed(format!(
+                    "command timed out after {}s: {command}",
+                    timeout.as_secs()
+                )));
+            };
+            let output = result.map_err(CoreError::Io)?;
             let duration_ms = start.elapsed().as_millis() as u64;
             let exit_code = output.status.code().unwrap_or(-1);
             let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -82,14 +99,33 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<T>>,
 {
-    let pre = runner.run_command(&cfg.pre_command, cfg.timeout).await?;
-    if pre.exit_code != 0 {
-        return Err(CoreError::QuiesceFailed(format!(
-            "pre-capture hook exited with {}: {}",
-            pre.exit_code,
-            pre.stderr.trim()
-        )));
-    }
+    let pre = match runner.run_command(&cfg.pre_command, cfg.timeout).await {
+        Ok(pre) if pre.exit_code == 0 => pre,
+        other => {
+            let e = match other {
+                Ok(pre) => CoreError::QuiesceFailed(format!(
+                    "pre-capture hook exited with {}: {}",
+                    pre.exit_code,
+                    pre.stderr.trim()
+                )),
+                Err(e) => e,
+            };
+            // The pre-hook may have frozen something before failing.
+            if let Some(post_cmd) = &cfg.post_command {
+                let cleanup = match runner.run_command(post_cmd, cfg.timeout).await {
+                    Ok(r) if r.exit_code == 0 => None,
+                    Ok(r) => Some(format!("exited with {}: {}", r.exit_code, r.stderr.trim())),
+                    Err(err) => Some(err.to_string()),
+                };
+                if let Some(cleanup) = cleanup {
+                    return Err(CoreError::QuiesceFailed(format!(
+                        "{e}; post-capture unquiesce also failed: {cleanup}"
+                    )));
+                }
+            }
+            return Err(e);
+        }
+    };
 
     let capture_res = capture().await;
 
@@ -98,7 +134,24 @@ where
         None => None,
     };
 
-    let captured = capture_res?;
+    let captured = match capture_res {
+        Ok(c) => c,
+        Err(e) => {
+            let post_failure = match &post_res {
+                Some(Ok(r)) if r.exit_code != 0 => {
+                    Some(format!("exited with {}: {}", r.exit_code, r.stderr.trim()))
+                }
+                Some(Err(err)) => Some(err.to_string()),
+                _ => None,
+            };
+            if let Some(post_failure) = post_failure {
+                return Err(CoreError::QuiesceFailed(format!(
+                    "{e}; post-capture unquiesce also failed: {post_failure}"
+                )));
+            }
+            return Err(e);
+        }
+    };
 
     let (post_exit_code, post_duration_ms) = match post_res {
         Some(Ok(r)) => {

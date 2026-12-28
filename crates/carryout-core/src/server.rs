@@ -61,18 +61,24 @@ impl RestoreHttpServer {
         let store = Arc::new(store);
 
         let join_handle = tokio::spawn(async move {
+            // Dropping the JoinSet aborts every connection still serving data.
+            let mut connections = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
                     _ = &mut shutdown_rx => break,
+                    Some(_) = connections.join_next(), if !connections.is_empty() => {}
                     accept_res = listener.accept() => {
                         match accept_res {
                             Ok((stream, _peer)) => {
+                                if connections.len() >= 256 {
+                                    continue;
+                                }
                                 let store = Arc::clone(&store);
                                 let manifest = Arc::clone(&manifest);
                                 let expected_path = expected_path.clone();
                                 let expected_token = expected_token.clone();
                                 let task_stats = Arc::clone(&task_stats);
-                                tokio::spawn(async move {
+                                connections.spawn(async move {
                                     let _ = handle_connection(
                                         stream,
                                         store,
@@ -83,11 +89,14 @@ impl RestoreHttpServer {
                                     ).await;
                                 });
                             }
-                            Err(_) => break,
+                            Err(_) => {
+                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            }
                         }
                     }
                 }
             }
+            connections.shutdown().await;
         });
 
         Ok(Self {
@@ -137,6 +146,75 @@ impl RestoreHttpServer {
     }
 }
 
+const MAX_REQUEST_HEADER_BYTES: usize = 16 * 1024;
+
+struct HttpRequest {
+    method: String,
+    target: String,
+    range: Option<String>,
+    auth: Option<String>,
+}
+
+async fn read_header_line(
+    reader: &mut BufReader<TcpStream>,
+    remaining: &mut usize,
+) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut line = Vec::new();
+    let limit = (*remaining + 1) as u64;
+    let n = reader.take(limit).read_until(b'\n', &mut line).await?;
+    if n > *remaining {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "request header too large",
+        ));
+    }
+    *remaining -= n;
+    Ok(line)
+}
+
+async fn read_request(reader: &mut BufReader<TcpStream>) -> Option<std::io::Result<HttpRequest>> {
+    async fn inner(reader: &mut BufReader<TcpStream>) -> std::io::Result<Option<HttpRequest>> {
+        let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid request");
+        let mut remaining = MAX_REQUEST_HEADER_BYTES;
+        let first = read_header_line(reader, &mut remaining).await?;
+        if first.is_empty() {
+            return Ok(None);
+        }
+        let first = String::from_utf8(first).map_err(|_| bad())?;
+        let mut parts = first.split_whitespace();
+        let method = parts.next().unwrap_or("").to_owned();
+        let target = parts.next().unwrap_or("").to_owned();
+        let mut range = None;
+        let mut auth = None;
+        loop {
+            let line = read_header_line(reader, &mut remaining).await?;
+            if line.is_empty() || line == b"\r\n" || line == b"\n" {
+                break;
+            }
+            let line = String::from_utf8(line).map_err(|_| bad())?;
+            if let Some((k, v)) = line.split_once(':') {
+                if k.eq_ignore_ascii_case("range") {
+                    range = Some(v.trim().to_owned());
+                } else if k.eq_ignore_ascii_case("authorization") {
+                    auth = Some(v.trim().to_owned());
+                }
+            }
+        }
+        Ok(Some(HttpRequest {
+            method,
+            target,
+            range,
+            auth,
+        }))
+    }
+    match inner(reader).await {
+        Ok(None) => None,
+        Ok(Some(r)) => Some(Ok(r)),
+        Err(e) => Some(Err(e)),
+    }
+}
+
 async fn handle_connection(
     stream: TcpStream,
     store: Arc<RepoStore>,
@@ -146,34 +224,35 @@ async fn handle_connection(
     stats: Arc<ServerStats>,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream);
-    let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line).await?;
-    if n == 0 {
-        return Ok(());
-    }
-
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let raw_target = parts.next().unwrap_or("");
-
-    let mut range_header: Option<String> = None;
-    let mut auth_header: Option<String> = None;
-    loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line).await?;
-        if read == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("range") {
-                range_header = Some(v.trim().to_owned());
-            } else if k.eq_ignore_ascii_case("authorization") {
-                auth_header = Some(v.trim().to_owned());
-            }
-        }
-    }
-
+    let request = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        read_request(&mut reader),
+    )
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "request header timeout"))?;
     let mut stream = reader.into_inner();
+    let Some(request) = request else {
+        return Ok(());
+    };
+    let request = match request {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            write_simple_error(
+                &mut stream,
+                "400 Bad Request",
+                "bad or oversized request header",
+            )
+            .await?;
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    let (method, raw_target, range_header, auth_header) = (
+        request.method.as_str(),
+        request.target.as_str(),
+        request.range.as_ref(),
+        request.auth.as_ref(),
+    );
 
     if method != "GET" && method != "HEAD" {
         write_simple_error(&mut stream, "405 Method Not Allowed", "method not allowed").await?;
@@ -195,7 +274,7 @@ async fn handle_connection(
             .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("token=")))
             .is_some_and(|v| v == tok);
         let bearer_ok = auth_header
-            .as_deref()
+            .map(String::as_str)
             .and_then(|h| h.strip_prefix("Bearer "))
             .is_some_and(|v| v == tok);
         if !query_ok && !bearer_ok {
@@ -205,7 +284,7 @@ async fn handle_connection(
     }
 
     let total_size = manifest.logical_size;
-    let (status_line, start, end_exclusive) = match range_header.as_deref() {
+    let (status_line, start, end_exclusive) = match range_header.map(String::as_str) {
         Some(hdr) => {
             if let Some((s, e)) = parse_byte_range(hdr, total_size) {
                 ("HTTP/1.1 206 Partial Content", s, e)
@@ -223,7 +302,7 @@ async fn handle_connection(
 
     let content_len = end_exclusive - start;
     let mut headers = format!(
-        "{status_line}\r\n         Content-Type: application/octet-stream\r\n         Accept-Ranges: bytes\r\n         Content-Length: {content_len}\r\n         X-Carryout-Snapshot: {}\r\n         X-Carryout-Image-Blake3: {}\r\n         Connection: close\r\n",
+        "{status_line}\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Length: {content_len}\r\nX-Carryout-Snapshot: {}\r\nX-Carryout-Image-Blake3: {}\r\nConnection: close\r\n",
         manifest.id, manifest.image_blake3
     );
     if status_line.contains("206") {

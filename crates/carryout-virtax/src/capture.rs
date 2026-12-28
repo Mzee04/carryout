@@ -118,18 +118,83 @@ pub async fn capture_machine_point(
         (pt.id, None)
     };
 
-    let ready = client.point(&point_handle_id).ready().await?;
-    if let PointState::Failed { why } = &ready.state {
-        return Err(VirtaxError::CaptureFailed(format!(
-            "point {} failed to reach ready state: {why}",
-            ready.id
-        )));
-    }
+    let ready = client.point(&point_handle_id).ready().await.map_err(|e| {
+        VirtaxError::CaptureFailed(format!(
+            "waiting for point {point_handle_id} (the point was created and is retained): {e}"
+        ))
+    })?;
+    check_point(&ready)?;
 
     Ok(CapturedPoint {
         point: ready,
         quiesce: quiesce_record,
     })
+}
+
+fn check_point(point: &Point) -> Result<()> {
+    match &point.state {
+        PointState::Ready => {}
+        PointState::Failed { why } => {
+            return Err(VirtaxError::CaptureFailed(format!(
+                "point {} failed to reach ready state: {why}",
+                point.id
+            )));
+        }
+        PointState::Keeping => {
+            return Err(VirtaxError::CaptureFailed(format!(
+                "point {} is not ready",
+                point.id
+            )));
+        }
+    }
+    if let Some(why) = &point.doubtful {
+        return Err(VirtaxError::CaptureFailed(format!(
+            "point {} is doubtful: {why}",
+            point.id
+        )));
+    }
+    Ok(())
+}
+
+/// Load a previously captured point without taking a new one.
+pub async fn existing_point(client: &Client, point_id: &virtax::PointId) -> Result<Point> {
+    let point = client.point(point_id).ready().await?;
+    check_point(&point)?;
+    Ok(point)
+}
+
+/// Check that an exported image has the same size as the frozen Virtax disk.
+/// Matching sizes do not prove that the contents are identical.
+pub async fn check_disk_size(
+    client: &Client,
+    point: &Point,
+    meta: &VirtaxPointMetadata,
+    image_size: u64,
+) -> Result<()> {
+    let pd = point
+        .disks
+        .iter()
+        .find(|d| d.name == meta.disk_block_name)
+        .ok_or_else(|| VirtaxError::Config("selected disk is missing from point".to_owned()))?;
+    let disk = client.disks().get(&pd.disk).await?;
+    if let Some(why) = disk
+        .doubtful
+        .clone()
+        .or_else(|| disk.lost.as_ref().map(|n| format!("lost on worker {n:?}")))
+    {
+        return Err(VirtaxError::CaptureFailed(format!(
+            "disk {} cannot be trusted: {why}",
+            disk.id
+        )));
+    }
+    let expected = u64::from(disk.size);
+    if expected != image_size {
+        return Err(VirtaxError::Config(format!(
+            "image is {image_size} bytes, but Virtax disk {} ('{}') of point {} is {expected} bytes; point is retained",
+            disk.id, meta.disk_block_name, point.id
+        )));
+    }
+    Ok(())
 }
 
 /// Extract `VirtaxPointMetadata` for a specific block name (defaulting to the
