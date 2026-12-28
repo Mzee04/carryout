@@ -1,0 +1,171 @@
+//! Before-capture DB/FS quiesce (and guaranteed after-capture unquiesce) hooks.
+
+use crate::manifest::QuiesceRecord;
+use crate::{CoreError, Result};
+use std::future::Future;
+use std::pin::Pin;
+use std::time::{Duration, Instant};
+use tokio::process::Command;
+
+/// Result of executing a single quiesce or unquiesce command.
+#[derive(Debug, Clone)]
+pub struct HookExecResult {
+    pub exit_code: i32,
+    pub duration_ms: u64,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Abstract quiesce runner so both local shell commands and Virtax `Inside/Exec`
+/// share the same pre/post lifecycle guarantees.
+pub trait QuiesceRunner: Send + Sync {
+    fn run_command<'a>(
+        &'a self,
+        command: &'a str,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<HookExecResult>> + Send + 'a>>;
+}
+
+/// Local shell quiesce runner (executes via `sh -c`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LocalShellQuiesce;
+
+impl QuiesceRunner for LocalShellQuiesce {
+    fn run_command<'a>(
+        &'a self,
+        command: &'a str,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<HookExecResult>> + Send + 'a>> {
+        Box::pin(async move {
+            let start = Instant::now();
+            let fut = Command::new("sh").arg("-c").arg(command).output();
+            let output = tokio::time::timeout(timeout, fut)
+                .await
+                .map_err(|_| {
+                    CoreError::QuiesceFailed(format!(
+                        "command timed out after {}s: {command}",
+                        timeout.as_secs()
+                    ))
+                })?
+                .map_err(CoreError::Io)?;
+            let duration_ms = start.elapsed().as_millis() as u64;
+            let exit_code = output.status.code().unwrap_or(-1);
+            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            Ok(HookExecResult {
+                exit_code,
+                duration_ms,
+                stdout,
+                stderr,
+            })
+        })
+    }
+}
+
+/// Configuration for a quiesce hook pair around a capture operation.
+#[derive(Debug, Clone)]
+pub struct QuiesceConfig {
+    pub pre_command: String,
+    pub post_command: Option<String>,
+    pub timeout: Duration,
+}
+
+/// Run `pre_command`, execute `capture`, and ALWAYS run `post_command` (if set)
+/// even when `capture` fails so frozen filesystems/databases are never left locked.
+pub async fn with_quiesce<R, T, F, Fut>(
+    runner: &R,
+    cfg: &QuiesceConfig,
+    capture: F,
+) -> Result<(T, QuiesceRecord)>
+where
+    R: QuiesceRunner,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let pre = runner.run_command(&cfg.pre_command, cfg.timeout).await?;
+    if pre.exit_code != 0 {
+        return Err(CoreError::QuiesceFailed(format!(
+            "pre-capture hook exited with {}: {}",
+            pre.exit_code,
+            pre.stderr.trim()
+        )));
+    }
+
+    let capture_res = capture().await;
+
+    let post_res = match &cfg.post_command {
+        Some(post_cmd) => Some(runner.run_command(post_cmd, cfg.timeout).await),
+        None => None,
+    };
+
+    let captured = capture_res?;
+
+    let (post_exit_code, post_duration_ms) = match post_res {
+        Some(Ok(r)) => {
+            if r.exit_code != 0 {
+                return Err(CoreError::QuiesceFailed(format!(
+                    "post-capture unquiesce hook exited with {}: {}",
+                    r.exit_code,
+                    r.stderr.trim()
+                )));
+            }
+            (Some(r.exit_code), Some(r.duration_ms))
+        }
+        Some(Err(e)) => return Err(e),
+        None => (None, None),
+    };
+
+    let record = QuiesceRecord {
+        pre_command: cfg.pre_command.clone(),
+        post_command: cfg.post_command.clone(),
+        pre_exit_code: pre.exit_code,
+        post_exit_code,
+        pre_duration_ms: pre.duration_ms,
+        post_duration_ms,
+        pre_stdout_excerpt: excerpt(&pre.stdout, 256),
+        pre_stderr_excerpt: excerpt(&pre.stderr, 256),
+    };
+
+    Ok((captured, record))
+}
+
+fn excerpt(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_owned()
+    } else {
+        let mut out: String = trimmed.chars().take(max_chars).collect();
+        out.push('…');
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn unquiesce_always_runs_even_if_capture_fails() {
+        let dir = tempdir().unwrap();
+        let marker = dir.path().join("unquiesced.txt");
+        let cfg = QuiesceConfig {
+            pre_command: "echo quiesced".to_owned(),
+            post_command: Some(format!("echo ok > {}", marker.display())),
+            timeout: Duration::from_secs(10),
+        };
+        let res: Result<()> = with_quiesce(&LocalShellQuiesce, &cfg, || async {
+            Err::<(), CoreError>(CoreError::InvalidArgument(
+                "simulated capture failure".to_owned(),
+            ))
+        })
+        .await
+        .map(|_| ());
+
+        assert!(res.is_err());
+        assert!(
+            marker.exists(),
+            "post-capture unquiesce hook must run on failure"
+        );
+    }
+}

@@ -1,0 +1,475 @@
+//! Content-addressed repository store for Carryout snapshots and chunks.
+
+use crate::chunker::{ChunkConfig, chunk_bytes, compress_chunk, decompress_chunk, is_all_zero};
+use crate::manifest::{
+    BackupStats, ExtentEntry, MANIFEST_VERSION, QuiesceRecord, RepoSummary, SnapshotManifest,
+    VirtaxPointMetadata,
+};
+use crate::sparse::{FileExtent, hash_file_blake3, scan_sparse_extents};
+use crate::{CoreError, Result};
+use chrono::Utc;
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+/// Window size for reading large data extents without holding huge disks in RAM.
+const READ_WINDOW_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
+/// Reusable zero buffer size for updating the full-image BLAKE3 hasher over holes.
+const ZERO_BUF_SIZE: usize = 64 * 1024;
+
+/// Options for backing up a local disk image or block file into a `RepoStore`.
+#[derive(Debug, Clone)]
+pub struct BackupOptions {
+    pub name: String,
+    pub source_kind: String,
+    pub parent_snapshot: Option<String>,
+    pub chunk_config: ChunkConfig,
+    pub quiesce: Option<QuiesceRecord>,
+    pub virtax: Option<VirtaxPointMetadata>,
+}
+
+impl Default for BackupOptions {
+    fn default() -> Self {
+        Self {
+            name: "snapshot".to_owned(),
+            source_kind: "local-sparse".to_owned(),
+            parent_snapshot: None,
+            chunk_config: ChunkConfig::default(),
+            quiesce: None,
+            virtax: None,
+        }
+    }
+}
+
+/// Result of verifying a snapshot's integrity in the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyReport {
+    pub snapshot_id: String,
+    pub total_chunks: usize,
+    pub unique_chunks_verified: usize,
+    pub logical_size: u64,
+    pub image_blake3: String,
+    pub ok: bool,
+}
+
+/// On-disk content-addressed repository store.
+///
+/// Layout:
+/// ```text
+/// <root>/
+///   chunks/<hh>/<blake3_hex>.zst
+///   manifests/<snapshot_id>.json
+/// ```
+#[derive(Debug, Clone)]
+pub struct RepoStore {
+    root: PathBuf,
+}
+
+impl RepoStore {
+    /// Open or initialize a Carryout repository at `root`.
+    pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
+        let root = root.into();
+        fs::create_dir_all(root.join("chunks"))?;
+        fs::create_dir_all(root.join("manifests"))?;
+        Ok(Self { root })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn chunk_path(&self, blake3_hex: &str) -> PathBuf {
+        let prefix = &blake3_hex[..2.min(blake3_hex.len())];
+        self.root
+            .join("chunks")
+            .join(prefix)
+            .join(format!("{blake3_hex}.zst"))
+    }
+
+    pub fn manifest_path(&self, snapshot_id: &str) -> PathBuf {
+        self.root
+            .join("manifests")
+            .join(format!("{snapshot_id}.json"))
+    }
+
+    /// Back up a sparse raw disk image at `source` into the repository.
+    pub fn backup_file(&self, source: &Path, opts: BackupOptions) -> Result<SnapshotManifest> {
+        let started = Instant::now();
+        let mut file = File::open(source)?;
+        let layout = scan_sparse_extents(&file)?;
+
+        let mut entries: Vec<ExtentEntry> = Vec::new();
+        let mut image_hasher = blake3::Hasher::new();
+        let zero_buf = vec![0u8; ZERO_BUF_SIZE];
+
+        let mut total_chunks: u64 = 0;
+        let mut new_chunks: u64 = 0;
+        let mut deduped_chunks: u64 = 0;
+        let mut new_raw_bytes: u64 = 0;
+        let mut deduped_raw_bytes: u64 = 0;
+        let mut new_compressed_bytes: u64 = 0;
+        let mut effective_hole_bytes: u64 = 0;
+        let mut effective_data_bytes: u64 = 0;
+
+        for extent in &layout.extents {
+            match *extent {
+                FileExtent::Hole { offset, len } => {
+                    hash_zeros(&mut image_hasher, len, &zero_buf);
+                    push_hole(&mut entries, offset, len);
+                    effective_hole_bytes += len;
+                }
+                FileExtent::Data { offset, len } => {
+                    file.seek(SeekFrom::Start(offset))?;
+                    let mut remaining = len;
+                    let mut cur_offset = offset;
+                    let mut buf = Vec::new();
+
+                    while remaining > 0 {
+                        let to_read = (remaining as usize).min(READ_WINDOW_BYTES);
+                        buf.resize(to_read, 0);
+                        file.read_exact(&mut buf)?;
+                        image_hasher.update(&buf);
+
+                        for chunk in chunk_bytes(&buf, opts.chunk_config) {
+                            let chunk_offset = cur_offset + chunk.relative_offset as u64;
+                            let chunk_len = chunk.data.len() as u64;
+
+                            // Collapse all-zero chunks into holes for extra savings even on
+                            // filesystems where sparse punching wasn't used.
+                            if is_all_zero(chunk.data) {
+                                push_hole(&mut entries, chunk_offset, chunk_len);
+                                effective_hole_bytes += chunk_len;
+                                continue;
+                            }
+
+                            effective_data_bytes += chunk_len;
+                            total_chunks += 1;
+
+                            let path = self.chunk_path(&chunk.blake3_hex);
+                            let compressed_len = if path.exists() {
+                                deduped_chunks += 1;
+                                deduped_raw_bytes += chunk_len;
+                                fs::metadata(&path)?.len()
+                            } else {
+                                let compressed =
+                                    compress_chunk(chunk.data, opts.chunk_config.zstd_level)?;
+                                let clen = compressed.len() as u64;
+                                Self::write_chunk_atomic(&path, &compressed)?;
+                                new_chunks += 1;
+                                new_raw_bytes += chunk_len;
+                                new_compressed_bytes += clen;
+                                clen
+                            };
+
+                            entries.push(ExtentEntry::Chunk {
+                                offset: chunk_offset,
+                                len: chunk_len,
+                                blake3: chunk.blake3_hex,
+                                compressed_len,
+                            });
+                        }
+
+                        cur_offset += to_read as u64;
+                        remaining -= to_read as u64;
+                    }
+                }
+            }
+        }
+
+        let duration_ms = started.elapsed().as_millis().max(1) as u64;
+        let duration_secs = duration_ms as f64 / 1000.0;
+        let throughput_mib_per_sec =
+            (layout.logical_size as f64 / (1024.0 * 1024.0)) / duration_secs;
+        let dedupe_ratio = if effective_data_bytes == 0 {
+            1.0
+        } else if new_raw_bytes == 0 {
+            effective_data_bytes as f64
+        } else {
+            effective_data_bytes as f64 / new_raw_bytes as f64
+        };
+
+        let image_blake3 = image_hasher.finalize().to_hex().to_string();
+        let created_at = Utc::now();
+        let id = format!(
+            "snp_{}_{}",
+            created_at.format("%Y%m%dT%H%M%S%3fZ"),
+            &image_blake3[..8]
+        );
+
+        let manifest = SnapshotManifest {
+            version: MANIFEST_VERSION,
+            id: id.clone(),
+            name: opts.name,
+            created_at,
+            source_kind: opts.source_kind,
+            source_path: source.display().to_string(),
+            parent_snapshot: opts.parent_snapshot,
+            logical_size: layout.logical_size,
+            image_blake3,
+            chunk_min: opts.chunk_config.min_size,
+            chunk_avg: opts.chunk_config.avg_size,
+            chunk_max: opts.chunk_config.max_size,
+            zstd_level: opts.chunk_config.zstd_level,
+            entries,
+            stats: BackupStats {
+                logical_bytes: layout.logical_size,
+                data_extent_bytes: effective_data_bytes,
+                hole_bytes: effective_hole_bytes,
+                total_chunks,
+                new_chunks,
+                deduped_chunks,
+                new_raw_bytes,
+                deduped_raw_bytes,
+                new_compressed_bytes,
+                duration_ms,
+                throughput_mib_per_sec,
+                dedupe_ratio,
+            },
+            quiesce: opts.quiesce,
+            virtax: opts.virtax,
+        };
+
+        self.save_manifest(&manifest)?;
+        Ok(manifest)
+    }
+
+    fn write_chunk_atomic(path: &Path, compressed: &[u8]) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        let mut f = File::create(&tmp)?;
+        f.write_all(compressed)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    fn save_manifest(&self, manifest: &SnapshotManifest) -> Result<()> {
+        let path = self.manifest_path(&manifest.id);
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        let json = serde_json::to_vec_pretty(manifest)?;
+        let mut f = File::create(&tmp)?;
+        f.write_all(&json)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Load a snapshot manifest by id (or by exact snapshot name if unique).
+    pub fn load_manifest(&self, id_or_name: &str) -> Result<SnapshotManifest> {
+        let direct = self.manifest_path(id_or_name);
+        if direct.exists() {
+            let bytes = fs::read(direct)?;
+            return Ok(serde_json::from_slice(&bytes)?);
+        }
+        let mut matches: Vec<SnapshotManifest> = self
+            .list_snapshots()?
+            .into_iter()
+            .filter(|m| m.name == id_or_name || m.id.starts_with(id_or_name))
+            .collect();
+        if matches.len() == 1 {
+            return Ok(matches.remove(0));
+        }
+        Err(CoreError::SnapshotNotFound(id_or_name.to_owned()))
+    }
+
+    /// List all snapshots sorted newest-first.
+    pub fn list_snapshots(&self) -> Result<Vec<SnapshotManifest>> {
+        let dir = self.root.join("manifests");
+        let mut out = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("json") {
+                let bytes = fs::read(&path)?;
+                let manifest: SnapshotManifest = serde_json::from_slice(&bytes)?;
+                out.push(manifest);
+            }
+        }
+        out.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        Ok(out)
+    }
+
+    /// Read, decompress, and BLAKE3-verify a single chunk from the store.
+    pub fn read_chunk(&self, blake3_hex: &str) -> Result<Vec<u8>> {
+        let path = self.chunk_path(blake3_hex);
+        if !path.exists() {
+            return Err(CoreError::ChunkMissing(blake3_hex.to_owned()));
+        }
+        let compressed = fs::read(path)?;
+        let raw = decompress_chunk(&compressed)?;
+        let actual = blake3::hash(&raw).to_hex().to_string();
+        if actual != blake3_hex {
+            return Err(CoreError::ChunkCorrupted {
+                expected: blake3_hex.to_owned(),
+                actual,
+            });
+        }
+        Ok(raw)
+    }
+
+    /// Restore a snapshot to a local sparse raw file at `dest`, preserving holes
+    /// via `set_len` + `seek`, and optionally verifying the restored image hash.
+    pub fn restore_to_file(
+        &self,
+        snapshot_id: &str,
+        dest: &Path,
+        verify_full_hash: bool,
+    ) -> Result<SnapshotManifest> {
+        let manifest = self.load_manifest(snapshot_id)?;
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let mut file = File::create(dest)?;
+        file.set_len(manifest.logical_size)?;
+
+        for entry in &manifest.entries {
+            match entry {
+                ExtentEntry::Hole { .. } => {
+                    // Sparse file already reads as zero over unallocated holes.
+                }
+                ExtentEntry::Chunk {
+                    offset,
+                    len,
+                    blake3,
+                    ..
+                } => {
+                    let raw = self.read_chunk(blake3)?;
+                    if raw.len() as u64 != *len {
+                        return Err(CoreError::ChunkCorrupted {
+                            expected: format!("len={len}"),
+                            actual: format!("len={}", raw.len()),
+                        });
+                    }
+                    file.seek(SeekFrom::Start(*offset))?;
+                    file.write_all(&raw)?;
+                }
+            }
+        }
+        file.sync_all()?;
+        drop(file);
+
+        if verify_full_hash {
+            let actual = hash_file_blake3(dest)?;
+            if actual != manifest.image_blake3 {
+                return Err(CoreError::ImageCorrupted {
+                    expected: manifest.image_blake3,
+                    actual,
+                });
+            }
+        }
+
+        Ok(manifest)
+    }
+
+    /// Verify every chunk referenced by `snapshot_id` and recompute the full-image BLAKE3 hash.
+    pub fn verify_snapshot(&self, snapshot_id: &str) -> Result<VerifyReport> {
+        let manifest = self.load_manifest(snapshot_id)?;
+        let mut seen = HashSet::new();
+        let mut total_chunks = 0usize;
+        let mut image_hasher = blake3::Hasher::new();
+        let zero_buf = vec![0u8; ZERO_BUF_SIZE];
+
+        for entry in &manifest.entries {
+            match entry {
+                ExtentEntry::Hole { len, .. } => {
+                    hash_zeros(&mut image_hasher, *len, &zero_buf);
+                }
+                ExtentEntry::Chunk { blake3, .. } => {
+                    total_chunks += 1;
+                    let raw = self.read_chunk(blake3)?;
+                    image_hasher.update(&raw);
+                    seen.insert(blake3.clone());
+                }
+            }
+        }
+
+        let actual = image_hasher.finalize().to_hex().to_string();
+        if actual != manifest.image_blake3 {
+            return Err(CoreError::ImageCorrupted {
+                expected: manifest.image_blake3,
+                actual,
+            });
+        }
+
+        Ok(VerifyReport {
+            snapshot_id: manifest.id,
+            total_chunks,
+            unique_chunks_verified: seen.len(),
+            logical_size: manifest.logical_size,
+            image_blake3: actual,
+            ok: true,
+        })
+    }
+
+    /// Compute aggregate storage and deduplication statistics for the whole repository.
+    pub fn summary(&self) -> Result<RepoSummary> {
+        let snapshots = self.list_snapshots()?;
+        let mut total_logical_bytes = 0u64;
+        let mut total_data_bytes = 0u64;
+        let mut unique_hashes = HashSet::new();
+        let mut total_stored_compressed_bytes = 0u64;
+
+        for s in &snapshots {
+            total_logical_bytes += s.logical_size;
+            total_data_bytes += s.stats.data_extent_bytes;
+            for e in &s.entries {
+                if let ExtentEntry::Chunk {
+                    blake3,
+                    compressed_len,
+                    ..
+                } = e
+                    && unique_hashes.insert(blake3.clone())
+                {
+                    total_stored_compressed_bytes += *compressed_len;
+                }
+            }
+        }
+
+        let overall_reduction_ratio = if total_stored_compressed_bytes == 0 {
+            1.0
+        } else {
+            total_logical_bytes as f64 / total_stored_compressed_bytes as f64
+        };
+
+        Ok(RepoSummary {
+            snapshot_count: snapshots.len(),
+            unique_chunks: unique_hashes.len(),
+            total_logical_bytes,
+            total_data_bytes,
+            total_stored_compressed_bytes,
+            overall_reduction_ratio,
+        })
+    }
+}
+
+fn push_hole(entries: &mut Vec<ExtentEntry>, offset: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    if let Some(ExtentEntry::Hole {
+        offset: prev_off,
+        len: prev_len,
+    }) = entries.last_mut()
+        && *prev_off + *prev_len == offset
+    {
+        *prev_len += len;
+        return;
+    }
+    entries.push(ExtentEntry::Hole { offset, len });
+}
+
+fn hash_zeros(hasher: &mut blake3::Hasher, mut remaining: u64, zero_buf: &[u8]) {
+    while remaining > 0 {
+        let n = (remaining as usize).min(zero_buf.len());
+        hasher.update(&zero_buf[..n]);
+        remaining -= n as u64;
+    }
+}

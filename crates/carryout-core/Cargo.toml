@@ -1,0 +1,25 @@
+[package]
+name = "carryout-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Sparse-extent reader, FastCDC + BLAKE3 + zstd content-addressed store, quiesce hooks, and streaming HTTP restore server"
+
+[dependencies]
+blake3.workspace = true
+chrono.workspace = true
+fastcdc.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
