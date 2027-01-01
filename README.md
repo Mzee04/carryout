@@ -4,7 +4,7 @@
 
 Built in Rust for the **Virtax Holiday Hackathon (Dec 21, 2026 – Jan 2, 2027)**. Carryout was written from scratch during the hackathon; its dependencies are used under their own licenses.
 
-> **Status:** Carryout has been tested locally with files and localhost HTTP. It compiles against ```virtax``` 0.1.25, but the full workflow has **not yet been run against a live Virtax cluster**. Virtax 0.1.25 has no control-API call to download a point's disk, so the operator must export the raw disk image between capture and backup.
+> **Status:** Carryout has a checksum-verified live run against Virtax 0.1.30 on a GitHub-hosted ```ubuntu-26.04``` runner. See [Real Virtax run](#real-virtax-run). Virtax has no control-API call to download a point's disk, so the operator must export the raw disk image between capture and backup.
 
 ## Why Carryout?
 
@@ -174,9 +174,39 @@ These benchmarks generate mostly sparse disk images. Each fork repeats the base 
 - **Stored compressed:** 35.60 MiB for 4.00 GiB logical (115.06×), or 280.00 MiB allocated data (7.87×).
 - **Restore of fork-3:** 1.00 GiB in 1,633 ms (627.1 MiB/s); BLAKE3 matched the original.
 
+## Real Virtax run
+
+These numbers come only from GitHub Actions run [53191890823](https://github.com/Mzee04/carryout/actions/runs/53191890823) (`Real Virtax run`, 1 Jan 2027). That job installed Virtax 0.1.30 on a private-repository `ubuntu-26.04` runner with official `virtax-install`, created machine `mch_66bdd93a187488f7664a` with a 256 MiB data disk, captured two points, backed both disks up with Carryout, restored the second snapshot into Virtax disk `dsk_e1fd49233312e134ca06`, and checked the restored files by SHA-256.
+
+Runner facts from that job:
+
+- Image: Ubuntu 26.04.1 LTS, image `20261220.41.1`
+- Kernel: `7.0.0-1024-azure`
+- `/dev/kvm`: present
+- CPUs / memory: 2 vCPUs, 7.7 GiB RAM
+- Disk before cleanup: 13 GiB free of 72 GiB; 43 GiB free after removing unused preinstalled toolchains
+- Virtax: release 0.1.30, cluster build `dba406df9d07b3d9`, rules 16; control, worker, and ingress all alive
+
+Carryout recorded these backup stats. Throughput is the snapshot's logical size divided by backup duration, so it includes sparse holes.
+
+| Snapshot | Logical | Allocated data | New compressed | Deduped raw | Dedupe ratio | Time | Logical throughput |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `carryout-v1` | 268435456 B | 2014386 B | 526611 B | 0 B | 1.0 | 497 ms | 515.1 MiB/s |
+| `carryout-v2` | 268435456 B | 2862550 B | 526718 B | 703666 B | 1.326 | 251 ms | 1019.9 MiB/s |
+
+Repository totals after both snapshots:
+
+- **Stored compressed:** 1053329 B for 536870912 B logical (509.69×), or 4876936 B allocated data (4.63×)
+- **Unique chunks:** 25
+- **Virtax restore of `carryout-v2`:** 268435456 B streamed in 4938 ms (51.8 MiB/s) into a second disk
+- **SHA-256 of restored `/data/payload.txt`, `/data/marker.txt`, and `/data/blob.bin`:** matched the live v2 files
+- **Local restore of `carryout-v2`:** matched the exported v2 image byte for byte
+
+The restore used a public Cloudflare quick-tunnel URL because Virtax `disk from-url` fetches only public addresses, and the runner's card address is private (`10.1.0.230`).
+
 ## Honest limits
 
-1. **No live cluster test yet.** A live Virtax cluster needs a Linux host with KVM and kernel 6.17 or later. CI runs only the local tests, demo, and a small benchmark on Ubuntu.
+1. **Live cluster coverage is the Real Virtax run above.** That run used a 256 MiB data disk on one GitHub-hosted runner. Local CI still runs the unit tests, demo, and a small synthetic benchmark.
 2. **Manual disk export.** As described above, Carryout does not extract disk bytes from Virtax. Nothing links the bytes of ```--image``` to the captured point beyond the size check.
 3. **Restored disks only.** Virtax ```disk from-url``` creates a raw block disk. Carryout keeps source metadata (machine kind, CPUs, memory, labels, tags, block name) in its manifest, but does not recreate the machine, restore memory, or write OCI boot metadata. A restored OCI disk therefore cannot be assumed to boot as an ```oci``` machine; use a restored ```efi``` image to boot, or attach the disk as data.
 4. **Public restore URL.** Virtax workers fetch ```from-url``` images only from public addresses. Carryout rejects obvious local and private addresses and ```localhost``` names before calling Virtax; DNS names are checked by Virtax itself.
@@ -189,6 +219,8 @@ These benchmarks generate mostly sparse disk images. Each fork repeats the base 
 ## CI
 
 GitHub Actions (```.github/workflows/ci.yml```) runs on ```ubuntu-26.04``` for pushes to ```main``` and pull requests: ```cargo fmt --all -- --check```, ```cargo clippy --workspace --all-targets -- -D warnings```, ```cargo test --workspace```, a 64 MiB ```demo```, and a small ```bench```.
+
+The separate [Real Virtax run](.github/workflows/real-virtax.yml) workflow runs on ```workflow_dispatch```, pushes to ```main```, and pull requests. It installs Virtax on the runner and uploads logs plus ```results.json``` as artifacts.
 
 ## License
 
