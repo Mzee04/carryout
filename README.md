@@ -4,7 +4,7 @@
 
 Built in Rust for the **Virtax Holiday Hackathon (Dec 21, 2026 – Jan 2, 2027)**. Carryout was written from scratch during the hackathon; its dependencies are used under their own licenses.
 
-> **Status:** Carryout has been tested locally with files and localhost HTTP. It compiles against ```virtax``` 0.1.25, but the full workflow has **not yet been run against a live Virtax cluster**. Virtax 0.1.25 has no control-API call to download a point's disk, so the operator must export the raw disk image between capture and backup.
+> **Status:** Carryout has been tested locally with files and localhost HTTP. It compiles against ```virtax``` 0.1.25. A live-cluster run is tracked in [Real Virtax run](#real-virtax-run). Virtax has no control-API call to download a point's disk, so the operator must export the raw disk image between capture and backup.
 
 ## Why Carryout?
 
@@ -174,9 +174,19 @@ These benchmarks generate mostly sparse disk images. Each fork repeats the base 
 - **Stored compressed:** 35.60 MiB for 4.00 GiB logical (115.06×), or 280.00 MiB allocated data (7.87×).
 - **Restore of fork-3:** 1.00 GiB in 1,633 ms (627.1 MiB/s); BLAKE3 matched the original.
 
+## Real Virtax run
+
+This section reports only numbers measured by the GitHub Actions workflow [`.github/workflows/real-virtax.yml`](.github/workflows/real-virtax.yml). That workflow installs a single-node Virtax cluster on an `ubuntu-26.04` runner with `virtax-install`, creates a real machine and data disk, then runs Carryout capture, backup, incremental backup, restore into a second Virtax disk, and a SHA-256 check of the restored files.
+
+GitHub-hosted `ubuntu-26.04` x64 runners currently ship kernel 7.0 and expose `/dev/kvm`. Virtax workers need kernel 6.17 or later and KVM. Private-repository runners start with about 14 GiB free disk, so the workflow deletes unused preinstalled toolchains before creating the Virtax file pool.
+
+**Measured live-cluster numbers are not available yet.** The first workflow run has not finished. Until a run completes against a real Virtax install, this README does not claim dedupe ratio, bytes stored, or backup/restore throughput from Virtax.
+
+If the live run cannot finish, this section will say which step failed and why.
+
 ## Honest limits
 
-1. **No live cluster test yet.** A live Virtax cluster needs a Linux host with KVM and kernel 6.17 or later. CI runs only the local tests, demo, and a small benchmark on Ubuntu.
+1. **Live cluster coverage is the Real Virtax run above.** Local CI still runs the unit tests, demo, and a small synthetic benchmark. A live Virtax cluster needs a Linux host with KVM and kernel 6.17 or later.
 2. **Manual disk export.** As described above, Carryout does not extract disk bytes from Virtax. Nothing links the bytes of ```--image``` to the captured point beyond the size check.
 3. **Restored disks only.** Virtax ```disk from-url``` creates a raw block disk. Carryout keeps source metadata (machine kind, CPUs, memory, labels, tags, block name) in its manifest, but does not recreate the machine, restore memory, or write OCI boot metadata. A restored OCI disk therefore cannot be assumed to boot as an ```oci``` machine; use a restored ```efi``` image to boot, or attach the disk as data.
 4. **Public restore URL.** Virtax workers fetch ```from-url``` images only from public addresses. Carryout rejects obvious local and private addresses and ```localhost``` names before calling Virtax; DNS names are checked by Virtax itself.
@@ -189,6 +199,8 @@ These benchmarks generate mostly sparse disk images. Each fork repeats the base 
 ## CI
 
 GitHub Actions (```.github/workflows/ci.yml```) runs on ```ubuntu-26.04``` for pushes to ```main``` and pull requests: ```cargo fmt --all -- --check```, ```cargo clippy --workspace --all-targets -- -D warnings```, ```cargo test --workspace```, a 64 MiB ```demo```, and a small ```bench```.
+
+The separate [Real Virtax run](.github/workflows/real-virtax.yml) workflow runs on ```workflow_dispatch```, pushes to ```main```, and pull requests. It installs Virtax on the runner and uploads logs plus ```results.json``` as artifacts.
 
 ## License
 

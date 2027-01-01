@@ -1,0 +1,106 @@
+name: Real Virtax run
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: real-virtax-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  real-virtax:
+    name: Install Virtax and run Carryout backup/restore
+    runs-on: ubuntu-26.04
+    timeout-minutes: 75
+    env:
+      VIRTAX_VERSION: "0.1.30"
+      POOL_SIZE: "16GiB"
+      OUT_DIR: ${{ github.workspace }}/.real-virtax-out
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Probe kernel, KVM, disk, and memory
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p "$OUT_DIR/logs"
+          {
+            echo "ImageOS=${ImageOS-}"
+            echo "ImageVersion=${ImageVersion-}"
+            uname -a
+            cat /etc/os-release
+            nproc
+            free -h
+            df -h /
+            ls -l /dev/kvm || true
+            ip -br -4 addr
+            ip route get 1.1.1.1
+          } | tee "$OUT_DIR/logs/runner-probe.txt"
+          test -c /dev/kvm
+          python3 - <<'PY'
+          import re, subprocess
+          rel = subprocess.check_output(["uname", "-r"], text=True).strip()
+          major, minor = [int(x) for x in re.match(r"(\d+)\.(\d+)", rel).groups()]
+          assert (major, minor) >= (6, 17), rel
+          print(f"kernel {rel} meets Virtax requirement 6.17+")
+          PY
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Carryout
+        run: cargo build --release --locked --bin carryout
+
+      - name: Run real Virtax backup and restore
+        shell: bash
+        env:
+          CARRYOUT_BIN: ${{ github.workspace }}/target/release/carryout
+        run: |
+          set -euxo pipefail
+          chmod +x scripts/real-virtax-e2e.sh
+          scripts/real-virtax-e2e.sh
+
+      - name: Collect Virtax diagnostics
+        if: always()
+        shell: bash
+        run: |
+          set -x
+          mkdir -p "$OUT_DIR/logs"
+          sudo systemctl status 'virtax-*' --no-pager || true
+          sudo journalctl -u 'virtax-*' -n 400 --no-pager > "$OUT_DIR/logs/virtax-journal.txt" || true
+          dkms status || true
+          lsmod | grep -E 'virtax|kvm' || true
+          sudo dmesg | tail -150 > "$OUT_DIR/logs/dmesg-tail.txt" || true
+          df -h > "$OUT_DIR/logs/df.txt" || true
+          free -h > "$OUT_DIR/logs/free.txt" || true
+          # Never upload cluster secrets.
+          rm -rf "$HOME/virtax-one/.virtax-state" || true
+
+      - name: Upload logs and results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: real-virtax-results
+          path: |
+            ${{ github.workspace }}/.real-virtax-out/logs/
+            ${{ github.workspace }}/.real-virtax-out/results.json
+            ${{ github.workspace }}/.real-virtax-out/backup-1.json
+            ${{ github.workspace }}/.real-virtax-out/backup-2.json
+            ${{ github.workspace }}/.real-virtax-out/restore.json
+            ${{ github.workspace }}/.real-virtax-out/list.json
+            ${{ github.workspace }}/.real-virtax-out/verify-1.json
+            ${{ github.workspace }}/.real-virtax-out/verify-2.json
+            ${{ github.workspace }}/.real-virtax-out/capture-1.json
+            ${{ github.workspace }}/.real-virtax-out/capture-2.json
+          retention-days: 14
+          if-no-files-found: warn
