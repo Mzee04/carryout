@@ -4,6 +4,7 @@
 //! `VIRTAX_API_KEY`, matching `vx` and `virtax::Client::from_env`).
 
 pub mod capture;
+pub mod export;
 pub mod restore;
 
 use thiserror::Error;

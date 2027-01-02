@@ -80,9 +80,14 @@ This runs the pre-hook inside the machine, captures a point, runs the post-hook 
 
 ### 2. Export the disk and back it up
 
-Obtain a raw copy of the frozen disk ID printed in ```capture.json```. How to get those bytes depends on your cluster: Virtax 0.1.25 does not provide a disk download call. Keep the image unchanged while backing it up.
+Virtax has no disk-download API. `carryout export` copies the frozen disk, attaches that copy to a helper machine **unmounted** (`--block data=DISK` with no mount path), and writes the raw block device to a local file. Keep the image unchanged while backing it up.
 
 ```bash
+carryout export \
+  --virtax-point pnt_... \
+  --disk-block boot \
+  --output /path/to/frozen-disk.raw
+
 carryout backup \
   --repo /var/backups/carryout \
   --image /path/to/frozen-disk.raw \
@@ -132,7 +137,7 @@ carryout-core
 | --- | --- |
 | ```crates/carryout-core``` | Sparse reading, chunk storage, quiesce hooks, restore server |
 | ```crates/carryout-virtax``` | Integration with the official ```virtax``` 0.1.25 Rust SDK |
-| ```crates/carryout-cli``` | ```carryout``` command: ```capture```, ```backup```, ```restore```, ```list```, ```verify```, ```demo```, ```bench```; add ```--json``` for JSON output |
+| ```crates/carryout-cli``` | ```carryout``` command: ```capture```, ```export```, ```backup```, ```restore```, ```list```, ```verify```, ```demo```, ```bench```; add ```--json``` for JSON output |
 
 ## Local benchmarks (synthetic data, no Virtax cluster)
 
@@ -207,7 +212,7 @@ The restore used a public Cloudflare quick-tunnel URL because Virtax `disk from-
 ## Honest limits
 
 1. **Live cluster coverage is the Real Virtax run above.** That run used a 256 MiB data disk on one GitHub-hosted runner. Local CI still runs the unit tests, demo, and a small synthetic benchmark.
-2. **Manual disk export.** As described above, Carryout does not extract disk bytes from Virtax. Nothing links the bytes of ```--image``` to the captured point beyond the size check.
+2. **Export uses a helper machine.** Virtax still has no disk-download API. `carryout export` copies the frozen disk and reads the unmounted copy from a helper machine. Backup still checks size, not content identity, against the point.
 3. **Restored disks only.** Virtax ```disk from-url``` creates a raw block disk. Carryout keeps source metadata (machine kind, CPUs, memory, labels, tags, block name) in its manifest, but does not recreate the machine, restore memory, or write OCI boot metadata. A restored OCI disk therefore cannot be assumed to boot as an ```oci``` machine; use a restored ```efi``` image to boot, or attach the disk as data.
 4. **Public restore URL.** Virtax workers fetch ```from-url``` images only from public addresses. Carryout rejects obvious local and private addresses and ```localhost``` names before calling Virtax; DNS names are checked by Virtax itself.
 5. **No encryption.** Chunks are compressed, not encrypted. Manifests also store source paths and hook commands, so do not put secrets in hook commands. New repositories, chunk files, and restored files are created with owner-only permissions on Unix; existing repository directory permissions are not changed. Encrypt offsite storage separately.

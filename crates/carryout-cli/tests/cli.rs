@@ -194,6 +194,14 @@ fn virtax_commands_report_missing_credentials() {
         "pnt_0123456789abcdef",
     ]);
     assert!(err(&existing).contains("VIRTAX_API environment variable"));
+    let export = run(&[
+        "export",
+        "--virtax-point",
+        "pnt_0123456789abcdef",
+        "--output",
+        tmp.path().join("exported.raw").to_str().unwrap(),
+    ]);
+    assert!(err(&export).contains("VIRTAX_API environment variable"));
     assert!(
         !repo.exists(),
         "failed credential check must not create a repository"

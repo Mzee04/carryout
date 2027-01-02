@@ -243,33 +243,16 @@ hash_data_files() {
 }
 
 export_disk_raw() {
-  local frozen_or_ready_disk="$1"
+  local point_id="$1"
   local dest="$2"
-  local copy helper helper_boot copy_json helper_json
-  copy_json="$("$VX" disk copy "$frozen_or_ready_disk" --name "export-$(basename "$dest")" --json)"
-  copy="$(echo "$copy_json" | json_id)"
-  "$VX" disk wait "$copy"
-  helper_boot="$("$VX" disk copy "$BOOT" --name "export-boot-$(basename "$dest")" --json | json_id)"
-  "$VX" disk wait "$helper_boot"
-  helper_json="$("$VX" machine create "$helper_boot" --name "export-$(basename "$dest")" --cpus 1 --memory 256M \
-    --net "eth0=$NET" --block "data=$copy:/export" --wait --json -- sleep 3600)"
-  helper="$(echo "$helper_json" | json_id)"
-  "$VX" machine wait "$helper" running
-  "$VX" machine exec "$helper" -- sh -c 'sync; df -h /export; cat /proc/mounts; ls -l /dev'
-  local dev
-  dev="$("$VX" machine exec "$helper" -- sh -c "awk '\$2==\"/export\"{print \$1}' /proc/mounts")"
-  echo "export device for $dest: $dev"
-  test -n "$dev" || fail "could not find mounted export device"
-  # Stream the raw block device out of the guest. base64 keeps the exec pipe binary-safe.
-  "$VX" machine exec "$helper" -- sh -c "dd if='$dev' bs=1M status=none | base64" \
-    | tr -d '\n' | base64 -d > "$dest"
+  "$CARRYOUT_BIN" export \
+    --virtax-point "$point_id" \
+    --disk-block data \
+    --output "$dest" \
+    --json | tee "$OUT_DIR/logs/export-$(basename "$dest").json"
   local got
   got="$(stat -c%s "$dest")"
   echo "exported $dest: $got bytes"
-  "$VX" disk get "$copy" --json | tee "$OUT_DIR/logs/export-$(basename "$dest").json" >/dev/null
-  "$VX" machine stop "$helper" --force --wait || true
-  "$VX" machine remove "$helper" --disks all || true
-  "$VX" disk remove "$copy" || true
   test "$got" -gt 0 || fail "exported image is empty"
 }
 
@@ -293,7 +276,7 @@ echo "point1=$POINT1 frozen1=$FROZEN1"
 
 step "Export frozen data disk 1 and back it up"
 IMG1="$OUT_DIR/images/data-v1.raw"
-export_disk_raw "$FROZEN1" "$IMG1"
+export_disk_raw "$POINT1" "$IMG1"
 BACKUP1_JSON="$OUT_DIR/backup-1.json"
 backup1_start="$(date +%s.%N)"
 "$CARRYOUT_BIN" backup \
@@ -322,9 +305,9 @@ CAPTURE2="$OUT_DIR/capture-2.json"
   --pre-quiesce "sync" \
   --post-quiesce "sync" \
   --json | tee "$CAPTURE2"
-FROZEN2="$(jq -r .virtax.frozen_disk_id "$CAPTURE2")"
+POINT2="$(jq -r .virtax.point_id "$CAPTURE2")"
 IMG2="$OUT_DIR/images/data-v2.raw"
-export_disk_raw "$FROZEN2" "$IMG2"
+export_disk_raw "$POINT2" "$IMG2"
 BACKUP2_JSON="$OUT_DIR/backup-2.json"
 backup2_start="$(date +%s.%N)"
 "$CARRYOUT_BIN" backup \

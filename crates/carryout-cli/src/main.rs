@@ -65,6 +65,21 @@ enum Commands {
         quiesce_timeout_secs: u64,
     },
 
+    /// Export a frozen Virtax point disk to a local raw image. The copy is attached unmounted so the bytes match the frozen disk.
+    Export {
+        /// Virtax point ID (pnt_...).
+        #[arg(long)]
+        virtax_point: String,
+
+        /// Disk block name on the point (defaults to the first disk, usually 'boot').
+        #[arg(long)]
+        disk_block: Option<String>,
+
+        /// Destination raw image path. Must not already exist.
+        #[arg(long)]
+        output: PathBuf,
+    },
+
     /// Back up a sparse disk image (optionally capturing a live Virtax point with a quiesce hook).
     Backup {
         /// Path to the Carryout content-addressed repository.
@@ -354,6 +369,54 @@ async fn main() -> Result<()> {
                 println!(
                     "Export this disk to a raw image, then run: carryout backup --repo <REPO> --image <IMAGE> --virtax-point {}",
                     m.point_id
+                );
+            }
+        }
+
+        Commands::Export {
+            virtax_point,
+            disk_block,
+            output,
+        } => {
+            carryout_virtax::check_env().context("checking Virtax credentials for export")?;
+            let point_id: virtax::PointId = virtax_point
+                .parse()
+                .context("parsing Virtax point ID (expected pnt_...)")?;
+            let client = connect_from_env()
+                .await
+                .context("connecting to Virtax control API")?;
+            let outcome = carryout_virtax::export::export_point_disk(
+                &client,
+                &point_id,
+                disk_block.as_deref(),
+                &output,
+            )
+            .await
+            .context("exporting Virtax disk")?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "point_id": outcome.point_id,
+                        "frozen_disk_id": outcome.frozen_disk_id,
+                        "disk_block": outcome.disk_block,
+                        "output": outcome.output,
+                        "bytes": outcome.bytes,
+                    }))?
+                );
+            } else {
+                println!("Exported point {}", outcome.point_id);
+                println!(
+                    "Frozen disk:   {} ({})",
+                    outcome.frozen_disk_id, outcome.disk_block
+                );
+                println!(
+                    "Output:        {} ({} bytes)",
+                    outcome.output, outcome.bytes
+                );
+                println!(
+                    "Next:          carryout backup --repo <REPO> --image {} --virtax-point {}",
+                    outcome.output, outcome.point_id
                 );
             }
         }
