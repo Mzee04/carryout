@@ -113,7 +113,7 @@ carryout restore \
   --advertise-url https://restore.example.com
 ```
 
-Carryout verifies the snapshot, generates a random token for the restore URL, and serves the raw image. The target cluster's workers must be able to reach ```--advertise-url```, which must route to ```--bind```. Use an HTTPS reverse proxy to protect the disk and token in transit. Carryout stops the server when the target disk finishes or fails.
+Carryout verifies the snapshot, generates a random token for the restore URL, and serves the raw image. Prefer `Authorization: Bearer <token>` when the client can send headers. The query token remains because Virtax `disk from-url` can only fetch a URL; redact `token=` from logs and proxy access logs. The target cluster's workers must be able to reach ```--advertise-url```, which must route to ```--bind```. Use an HTTPS reverse proxy to protect the disk and token in transit. Carryout stops the server when the target disk finishes or fails.
 
 To serve a snapshot yourself, use ```carryout restore --repo ./repo --snapshot snap-1 --serve 127.0.0.1:8080```. It prints the URL, including the token.
 
@@ -181,7 +181,11 @@ These benchmarks generate mostly sparse disk images. Each fork repeats the base 
 
 ## Real Virtax run
 
-These numbers come only from GitHub Actions run [53191890823](https://github.com/Mzee04/carryout/actions/runs/53191890823) (`Real Virtax run`, 1 Jan 2027). That job installed Virtax 0.1.30 on a private-repository `ubuntu-26.04` runner with official `virtax-install`, created machine `mch_66bdd93a187488f7664a` with a 256 MiB data disk, captured two points, backed both disks up with Carryout, restored the second snapshot into Virtax disk `dsk_e1fd49233312e134ca06`, and checked the restored files by SHA-256.
+These numbers come only from GitHub Actions run [53191890823](https://github.com/Mzee04/carryout/actions/runs/53191890823) (`Real Virtax run`, 1 Jan 2027). The measured `results.json` from that run is committed at [`docs/real-virtax-results.json`](docs/real-virtax-results.json) because the Actions artifact expires. That job installed Virtax 0.1.30 on a private-repository `ubuntu-26.04` runner with official `virtax-install`, created machine `mch_66bdd93a187488f7664a` with a 256 MiB data disk, captured two points, backed both disks up with Carryout, restored the second snapshot into Virtax disk `dsk_e1fd49233312e134ca06` **in the same cluster**, and checked the restored files by SHA-256. This was not a cross-cluster restore.
+
+The live data was only about 2–3 MB on a 256 MiB disk. The 509.69× logical figure comes from sparseness. The allocated-data figure is 4.63×.
+
+That measured run exported each frozen disk by copying it, attaching the copy **mounted** at `/export` in a helper machine, and streaming the mounted block device. Current `carryout export` attaches the copy unmounted so the dumped bytes match the frozen disk. A later rerun with the unmounted export is recorded below if it completed.
 
 Runner facts from that job:
 
@@ -201,7 +205,7 @@ Carryout recorded these backup stats. Throughput is the snapshot's logical size 
 
 Repository totals after both snapshots:
 
-- **Stored compressed:** 1053329 B for 536870912 B logical (509.69×), or 4876936 B allocated data (4.63×)
+- **Stored compressed:** 1053329 B for 4876936 B allocated data (**4.63×**), or 536870912 B logical (509.69×, mostly sparse holes)
 - **Unique chunks:** 25
 - **Virtax restore of `carryout-v2`:** 268435456 B streamed in 4938 ms (51.8 MiB/s) into a second disk
 - **SHA-256 of restored `/data/payload.txt`, `/data/marker.txt`, and `/data/blob.bin`:** matched the live v2 files
@@ -217,7 +221,7 @@ The restore used a public Cloudflare quick-tunnel URL because Virtax `disk from-
 4. **Public restore URL.** Virtax workers fetch ```from-url``` images only from public addresses. Carryout rejects obvious local and private addresses and ```localhost``` names before calling Virtax; DNS names are checked by Virtax itself.
 5. **No encryption.** Chunks are compressed, not encrypted. Manifests also store source paths and hook commands, so do not put secrets in hook commands. New repositories, chunk files, and restored files are created with owner-only permissions on Unix; existing repository directory permissions are not changed. Encrypt offsite storage separately.
 6. **No retention or cleanup.** Carryout cannot delete old snapshots or remove unused chunks.
-7. **Interrupted hooks.** Unquiesce runs after ordinary errors and hook timeouts. It is not guaranteed if Carryout itself is killed or the host fails.
+7. **Interrupted hooks.** Unquiesce runs after ordinary errors, hook timeouts, SIGINT, and SIGTERM. It is not guaranteed if Carryout is killed with SIGKILL or the host fails.
 8. **Concurrent changes.** Carryout rejects a regular input file if its size or modification time changes during backup. Still, supply a frozen disk or an image that nothing else writes to; changes to a block device are not detected.
 9. **Captured points remain in Virtax.** Carryout does not remove the points it captures, and a failed import can leave a failed disk in the target cluster. Remove unneeded ones with ```vx```.
 

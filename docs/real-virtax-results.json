@@ -1,0 +1,78 @@
+{
+  "mode": "real-virtax",
+  "measured_at_unix": 1798834168,
+  "environment": {
+    "kernel": "7.0.0-1024-azure",
+    "virtax_version": "0.1.30",
+    "card_ip": "10.1.0.230",
+    "outside_dev": "eth0",
+    "github_run_id": "53191890823",
+    "github_sha": "59b6b85cb78c525cbfd085730862cc197447cd45",
+    "github_repository": "Mzee04/carryout",
+    "runner_os": "Linux",
+    "runner_arch": "X64"
+  },
+  "snapshots": [
+    {
+      "id": "snp_20270101T200908291Z_6aaafb3c",
+      "name": "carryout-v1",
+      "logical_bytes": 268435456,
+      "data_extent_bytes": 2014386,
+      "hole_bytes": 266421070,
+      "new_compressed_bytes": 526611,
+      "new_raw_bytes": 2014386,
+      "deduped_raw_bytes": 0,
+      "dedupe_ratio": 1.0,
+      "duration_ms": 497,
+      "throughput_mib_per_sec": 515.0905432595573,
+      "virtax_point_id": "pnt_c08d0e6df619bd89c182",
+      "virtax_disk_id": "dsk_2bcbdffe9b54b82defa8",
+      "source_kind": "virtax-point"
+    },
+    {
+      "id": "snp_20270101T200916335Z_ebf2e886",
+      "name": "carryout-v2",
+      "logical_bytes": 268435456,
+      "data_extent_bytes": 2862550,
+      "hole_bytes": 265572906,
+      "new_compressed_bytes": 526718,
+      "new_raw_bytes": 2158884,
+      "deduped_raw_bytes": 703666,
+      "dedupe_ratio": 1.3259396984738412,
+      "duration_ms": 251,
+      "throughput_mib_per_sec": 1019.9203187250996,
+      "virtax_point_id": "pnt_9b4492fa5733fcf8757e",
+      "virtax_disk_id": "dsk_2ee75830285edf221fc5",
+      "source_kind": "virtax-point"
+    }
+  ],
+  "repo": {
+    "snapshot_count": 2,
+    "unique_chunks": 25,
+    "total_logical_bytes": 536870912,
+    "total_data_bytes": 4876936,
+    "total_stored_compressed_bytes": 1053329,
+    "logical_reduction_ratio": 509.6896715081423,
+    "data_reduction_ratio": 4.630021579202699
+  },
+  "incremental": {
+    "second_backup_deduped_raw_bytes": 703666,
+    "second_backup_new_compressed_bytes": 526718,
+    "second_backup_dedupe_ratio": 1.3259396984738412
+  },
+  "restore": {
+    "disk_id": "dsk_e1fd49233312e134ca06",
+    "disk_name": "carryout-restored",
+    "bytes_streamed": 268435456,
+    "duration_ms": 4938,
+    "throughput_mib_per_sec": 51.84285135682463,
+    "advertise_url_host": "shield-junction-neighbors-cheers.trycloudflare.com",
+    "checksums_matched": true,
+    "local_image_matched": true
+  },
+  "wall_clock_sec": {
+    "backup_v1": 0.509,
+    "backup_v2": 0.263,
+    "restore_virtax": 5.003
+  }
+}
