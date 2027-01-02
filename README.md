@@ -181,41 +181,41 @@ These benchmarks generate mostly sparse disk images. Each fork repeats the base 
 
 ## Real Virtax run
 
-These numbers come only from GitHub Actions run [53191890823](https://github.com/Mzee04/carryout/actions/runs/53191890823) (`Real Virtax run`, 1 Jan 2027). The measured `results.json` from that run is committed at [`docs/real-virtax-results.json`](docs/real-virtax-results.json) because the Actions artifact expires. That job installed Virtax 0.1.30 on a private-repository `ubuntu-26.04` runner with official `virtax-install`, created machine `mch_66bdd93a187488f7664a` with a 256 MiB data disk, captured two points, backed both disks up with Carryout, restored the second snapshot into Virtax disk `dsk_e1fd49233312e134ca06` **in the same cluster**, and checked the restored files by SHA-256. This was not a cross-cluster restore.
+These numbers come only from GitHub Actions run [53224562634](https://github.com/Mzee04/carryout/actions/runs/53224562634) (`Real Virtax run`, 2 Jan 2027). The measured `results.json` from that run is committed at [`docs/real-virtax-results.json`](docs/real-virtax-results.json) because the Actions artifact expires. That job installed Virtax 0.1.30 on an `ubuntu-26.04` runner with official `virtax-install`, created machine `mch_9fac187670ddfab73e9e` with a 256 MiB data disk, captured two points, exported each frozen disk with `carryout export`, backed both images up, restored the second snapshot into Virtax disk `dsk_74880d8ce953a92a6f34` **in the same cluster**, and checked the restored files by SHA-256. This was not a cross-cluster restore.
 
-The live data was only about 2–3 MB on a 256 MiB disk. The 509.69× logical figure comes from sparseness. The allocated-data figure is 4.63×.
+The live data was only about 2–3 MB on a 256 MiB disk (2007334 B allocated on v1, 2839214 B on v2). The 509.73× logical figure comes from sparseness. The allocated-data figure is **4.60×**.
 
-That measured run exported each frozen disk by copying it, attaching the copy **mounted** at `/export` in a helper machine, and streaming the mounted block device. Current `carryout export` attaches the copy unmounted so the dumped bytes match the frozen disk. A later rerun with the unmounted export is recorded below if it completed.
+`carryout export` copied each frozen disk, attached that copy **unmounted** to a helper machine (`--block data=DISK` with no mount path), and streamed the raw block device. An earlier passing run, [53191890823](https://github.com/Mzee04/carryout/actions/runs/53191890823), exported by mounting the copy at `/export`; those older figures are superseded by the run above.
 
 Runner facts from that job:
 
 - Image: Ubuntu 26.04.1 LTS, image `20261220.41.1`
 - Kernel: `7.0.0-1024-azure`
 - `/dev/kvm`: present
-- CPUs / memory: 2 vCPUs, 7.7 GiB RAM
-- Disk before cleanup: 13 GiB free of 72 GiB; 43 GiB free after removing unused preinstalled toolchains
-- Virtax: release 0.1.30, cluster build `dba406df9d07b3d9`, rules 16; control, worker, and ingress all alive
+- CPUs / memory: 4 vCPUs, 15 GiB RAM
+- Disk before the job: 85 GiB free of 145 GiB
+- Virtax: release 0.1.30, cluster build `dba406df9d07b3d9`, rules 16
 
 Carryout recorded these backup stats. Throughput is the snapshot's logical size divided by backup duration, so it includes sparse holes.
 
 | Snapshot | Logical | Allocated data | New compressed | Deduped raw | Dedupe ratio | Time | Logical throughput |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `carryout-v1` | 268435456 B | 2014386 B | 526611 B | 0 B | 1.0 | 497 ms | 515.1 MiB/s |
-| `carryout-v2` | 268435456 B | 2862550 B | 526718 B | 703666 B | 1.326 | 251 ms | 1019.9 MiB/s |
+| `carryout-v1` | 268435456 B | 2007334 B | 526450 B | 0 B | 1.0 | 175 ms | 1462.9 MiB/s |
+| `carryout-v2` | 268435456 B | 2839214 B | 526794 B | 696614 B | 1.325 | 176 ms | 1454.5 MiB/s |
 
 Repository totals after both snapshots:
 
-- **Stored compressed:** 1053329 B for 4876936 B allocated data (**4.63×**), or 536870912 B logical (509.69×, mostly sparse holes)
-- **Unique chunks:** 25
-- **Virtax restore of `carryout-v2`:** 268435456 B streamed in 4938 ms (51.8 MiB/s) into a second disk
+- **Stored compressed:** 1053244 B for 4846548 B allocated data (**4.60×**), or 536870912 B logical (509.73×, mostly sparse holes)
+- **Unique chunks:** 24
+- **Virtax restore of `carryout-v2`:** 268435456 B streamed in 4952 ms (51.7 MiB/s) into a second disk
 - **SHA-256 of restored `/data/payload.txt`, `/data/marker.txt`, and `/data/blob.bin`:** matched the live v2 files
 - **Local restore of `carryout-v2`:** matched the exported v2 image byte for byte
 
-The restore used a public Cloudflare quick-tunnel URL because Virtax `disk from-url` fetches only public addresses, and the runner's card address is private (`10.1.0.230`).
+The restore used a public Cloudflare quick-tunnel URL because Virtax `disk from-url` fetches only public addresses, and the runner's card address is private (`10.1.0.234`).
 
 ## Honest limits
 
-1. **Live cluster coverage is the Real Virtax run above.** That run used a 256 MiB data disk on one GitHub-hosted runner. Local CI still runs the unit tests, demo, and a small synthetic benchmark.
+1. **Live cluster coverage is the Real Virtax run above.** That run used a 256 MiB data disk on one GitHub-hosted runner and restored into the same cluster. Local CI still runs the unit tests, demo, and a small synthetic benchmark.
 2. **Export uses a helper machine.** Virtax still has no disk-download API. `carryout export` copies the frozen disk and reads the unmounted copy from a helper machine. Backup still checks size, not content identity, against the point.
 3. **Restored disks only.** Virtax ```disk from-url``` creates a raw block disk. Carryout keeps source metadata (machine kind, CPUs, memory, labels, tags, block name) in its manifest, but does not recreate the machine, restore memory, or write OCI boot metadata. A restored OCI disk therefore cannot be assumed to boot as an ```oci``` machine; use a restored ```efi``` image to boot, or attach the disk as data.
 4. **Public restore URL.** Virtax workers fetch ```from-url``` images only from public addresses. Carryout rejects obvious local and private addresses and ```localhost``` names before calling Virtax; DNS names are checked by Virtax itself.
