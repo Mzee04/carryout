@@ -119,6 +119,8 @@ pub async fn export_point_disk(
         .machines()
         .create_oci(&helper_boot.id, Size::new(1, Bytes::mib(256)))
         .name("carryout-export-helper")
+        .command(["sleep"])
+        .args(["3600"])
         .block(Block::new("data", &copy.id))
         .wait()
         .await?;
