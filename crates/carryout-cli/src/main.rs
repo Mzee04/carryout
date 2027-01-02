@@ -493,8 +493,28 @@ async fn main() -> Result<()> {
                 // Local backups have no separate snapshot: keep the source
                 // quiesced until the entire image has been read and stored.
                 let mut stored_id = None;
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let cancel_flag = std::sync::Arc::clone(&cancel);
+                tokio::spawn(async move {
+                    wait_for_cli_interrupt().await;
+                    cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                });
+                let store_for_backup = store.clone();
+                let image_for_backup = image.clone();
                 let result = with_quiesce(&LocalShellQuiesce, &qcfg, || async {
-                    let stored = store.backup_file(&image, opts)?;
+                    let stored = tokio::task::spawn_blocking(move || {
+                        store_for_backup.backup_file_cancellable(
+                            &image_for_backup,
+                            opts,
+                            Some(cancel.as_ref()),
+                        )
+                    })
+                    .await
+                    .map_err(|e| {
+                        carryout_core::CoreError::InvalidArgument(format!(
+                            "backup task failed: {e}"
+                        ))
+                    })??;
                     stored_id = Some(stored.id.clone());
                     Ok(stored)
                 })
@@ -1123,6 +1143,22 @@ fn mib_bytes(mib: u64) -> Result<u64> {
     mib.checked_mul(1024 * 1024)
         .filter(|v| *v <= u64::MAX / 3)
         .ok_or_else(|| anyhow::anyhow!("size is too large: {mib} MiB"))
+}
+
+async fn wait_for_cli_interrupt() {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 async fn wait_for_stop() -> Result<()> {

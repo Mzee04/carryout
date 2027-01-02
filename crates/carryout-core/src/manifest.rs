@@ -101,3 +101,79 @@ pub struct RepoSummary {
     pub total_stored_compressed_bytes: u64,
     pub overall_reduction_ratio: f64,
 }
+
+impl ExtentEntry {
+    pub fn offset(&self) -> u64 {
+        match self {
+            Self::Hole { offset, .. } | Self::Chunk { offset, .. } => *offset,
+        }
+    }
+
+    pub fn len(&self) -> u64 {
+        match self {
+            Self::Hole { len, .. } | Self::Chunk { len, .. } => *len,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Reject manifests that cannot be restored safely.
+///
+/// Checks the schema version and requires extents to be ordered, non-overlapping,
+/// nonzero, inside `logical_size`, and to cover the whole image. Chunk payload
+/// lengths are checked later, when the chunk is decompressed.
+pub fn validate_manifest(manifest: &SnapshotManifest) -> crate::Result<()> {
+    if manifest.version != MANIFEST_VERSION {
+        return Err(crate::CoreError::InvalidManifest(format!(
+            "unsupported manifest version {} (expected {MANIFEST_VERSION})",
+            manifest.version
+        )));
+    }
+    if manifest.id.is_empty() {
+        return Err(crate::CoreError::InvalidManifest(
+            "manifest id is empty".to_owned(),
+        ));
+    }
+    let mut expected = 0u64;
+    for (i, entry) in manifest.entries.iter().enumerate() {
+        let offset = entry.offset();
+        let len = entry.len();
+        if len == 0 {
+            return Err(crate::CoreError::InvalidManifest(format!(
+                "extent {i} has zero length"
+            )));
+        }
+        if offset != expected {
+            return Err(crate::CoreError::InvalidManifest(format!(
+                "extent {i} starts at {offset}, expected {expected} (extents must be ordered, non-overlapping, and cover the image)"
+            )));
+        }
+        let end = offset.checked_add(len).ok_or_else(|| {
+            crate::CoreError::InvalidManifest(format!("extent {i} offset+len overflows"))
+        })?;
+        if end > manifest.logical_size {
+            return Err(crate::CoreError::InvalidManifest(format!(
+                "extent {i} ends at {end}, past logical size {}",
+                manifest.logical_size
+            )));
+        }
+        if let ExtentEntry::Chunk { blake3, .. } = entry
+            && (blake3.len() != 64 || !blake3.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(crate::CoreError::InvalidManifest(format!(
+                "extent {i} has an invalid BLAKE3 hash"
+            )));
+        }
+        expected = end;
+    }
+    if expected != manifest.logical_size {
+        return Err(crate::CoreError::InvalidManifest(format!(
+            "extents cover {expected} bytes, logical size is {}",
+            manifest.logical_size
+        )));
+    }
+    Ok(())
+}

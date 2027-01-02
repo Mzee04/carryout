@@ -38,6 +38,12 @@ pub enum CoreError {
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 
+    #[error("invalid manifest: {0}")]
+    InvalidManifest(String),
+
+    #[error("interrupted: {0}")]
+    Interrupted(String),
+
     #[error("HTTP restore server error: {0}")]
     Server(String),
 }

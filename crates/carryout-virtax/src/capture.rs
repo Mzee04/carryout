@@ -43,32 +43,42 @@ impl QuiesceRunner for VirtaxExecQuiesce {
             // Virtax Exec timeouts require whole seconds.
             let whole_secs = Duration::from_secs(timeout.as_secs().max(1));
             let exec = Exec::new(["sh", "-c", command]).timeout(whole_secs);
-            let mut stream = self
-                .client
-                .machine(&self.machine_id)
-                .exec(exec, tokio_stream::empty())
-                .await
-                .map_err(|e| CoreError::QuiesceFailed(format!("virtax exec failed: {e}")))?;
+            let machine = self.client.machine(&self.machine_id);
+            let run = async {
+                let mut stream = machine
+                    .exec(exec, tokio_stream::empty())
+                    .await
+                    .map_err(|e| CoreError::QuiesceFailed(format!("virtax exec failed: {e}")))?;
 
-            let mut stdout = Vec::new();
-            let mut stderr = Vec::new();
-            let mut exit_code = -1i32;
+                let mut stdout = Vec::new();
+                let mut stderr = Vec::new();
+                let mut exit_code = -1i32;
 
-            while let Some(item) = stream.next().await {
-                let written = item.map_err(|e| {
-                    CoreError::QuiesceFailed(format!("virtax exec stream error: {e}"))
-                })?;
-                match written {
-                    Written::Output(bytes) => stdout.extend_from_slice(&bytes),
-                    Written::Errors(bytes) => stderr.extend_from_slice(&bytes),
-                    Written::Exited(Ended::Code(code)) => exit_code = code,
-                    Written::Exited(Ended::Signal(sig)) => {
-                        stderr.extend_from_slice(format!("killed by signal {sig}").as_bytes());
-                        exit_code = 128;
+                while let Some(item) = stream.next().await {
+                    let written = item.map_err(|e| {
+                        CoreError::QuiesceFailed(format!("virtax exec stream error: {e}"))
+                    })?;
+                    match written {
+                        Written::Output(bytes) => stdout.extend_from_slice(&bytes),
+                        Written::Errors(bytes) => stderr.extend_from_slice(&bytes),
+                        Written::Exited(Ended::Code(code)) => exit_code = code,
+                        Written::Exited(Ended::Signal(sig)) => {
+                            stderr.extend_from_slice(format!("killed by signal {sig}").as_bytes());
+                            exit_code = 128;
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
-            }
+                Ok::<_, CoreError>((stdout, stderr, exit_code))
+            };
+
+            let (stdout, stderr, exit_code) =
+                tokio::time::timeout(timeout, run).await.map_err(|_| {
+                    CoreError::QuiesceFailed(format!(
+                        "virtax exec timed out after {}s: {command}",
+                        timeout.as_secs()
+                    ))
+                })??;
 
             Ok(HookExecResult {
                 exit_code,
@@ -107,7 +117,12 @@ pub async fn capture_machine_point(
                 .await
                 .map_err(|e| CoreError::QuiesceFailed(format!("point capture failed: {e}")))
         })
-        .await?;
+        .await
+        .map_err(|e| {
+            VirtaxError::CaptureFailed(format!(
+                "{e} (if a point was created it is retained; check vx point list)"
+            ))
+        })?;
         (pt.id, Some(rec))
     } else {
         let pt = client

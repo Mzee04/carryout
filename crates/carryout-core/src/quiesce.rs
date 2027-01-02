@@ -87,8 +87,31 @@ pub struct QuiesceConfig {
     pub timeout: Duration,
 }
 
+async fn wait_for_interrupt() {
+    #[cfg(unix)]
+    {
+        let mut term =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            () = async {
+                if let Some(term) = term.as_mut() {
+                    term.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 /// Run `pre_command`, execute `capture`, and ALWAYS run `post_command` (if set)
 /// even when `capture` fails so frozen filesystems/databases are never left locked.
+/// SIGINT and SIGTERM also run the unquiesce hook before returning.
 pub async fn with_quiesce<R, T, F, Fut>(
     runner: &R,
     cfg: &QuiesceConfig,
@@ -99,7 +122,13 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<T>>,
 {
-    let pre = match runner.run_command(&cfg.pre_command, cfg.timeout).await {
+    let pre_outcome = tokio::select! {
+        res = runner.run_command(&cfg.pre_command, cfg.timeout) => res,
+        () = wait_for_interrupt() => Err(CoreError::Interrupted(
+            "received SIGINT or SIGTERM during quiesce".to_owned(),
+        )),
+    };
+    let pre = match pre_outcome {
         Ok(pre) if pre.exit_code == 0 => pre,
         other => {
             let e = match other {
@@ -127,7 +156,12 @@ where
         }
     };
 
-    let capture_res = capture().await;
+    let capture_res = tokio::select! {
+        res = capture() => res,
+        () = wait_for_interrupt() => Err(CoreError::Interrupted(
+            "received SIGINT or SIGTERM during capture/backup".to_owned(),
+        )),
+    };
 
     let post_res = match &cfg.post_command {
         Some(post_cmd) => Some(runner.run_command(post_cmd, cfg.timeout).await),

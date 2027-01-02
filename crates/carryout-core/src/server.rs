@@ -43,7 +43,9 @@ impl RestoreHttpServer {
         bind_addr: SocketAddr,
         token: Option<String>,
     ) -> Result<Self> {
-        let manifest = Arc::new(store.load_manifest(snapshot_id)?);
+        let manifest = store.load_manifest(snapshot_id)?;
+        crate::manifest::validate_manifest(&manifest)?;
+        let manifest = Arc::new(manifest);
         let listener = TcpListener::bind(bind_addr)
             .await
             .map_err(|e| CoreError::Server(format!("bind {bind_addr}: {e}")))?;
@@ -71,6 +73,7 @@ impl RestoreHttpServer {
                         match accept_res {
                             Ok((stream, _peer)) => {
                                 if connections.len() >= 256 {
+                                    drop(stream);
                                     continue;
                                 }
                                 let store = Arc::clone(&store);
@@ -147,6 +150,10 @@ impl RestoreHttpServer {
 }
 
 const MAX_REQUEST_HEADER_BYTES: usize = 16 * 1024;
+const HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
+const UNAUTH_HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 struct HttpRequest {
     method: String,
@@ -223,13 +230,16 @@ async fn handle_connection(
     expected_token: Option<&str>,
     stats: Arc<ServerStats>,
 ) -> std::io::Result<()> {
+    let deadline = tokio::time::Instant::now() + REQUEST_DEADLINE;
     let mut reader = BufReader::new(stream);
-    let request = tokio::time::timeout(
-        std::time::Duration::from_secs(15),
-        read_request(&mut reader),
-    )
-    .await
-    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "request header timeout"))?;
+    let header_timeout = if expected_token.is_some() {
+        UNAUTH_HEADER_TIMEOUT
+    } else {
+        HEADER_TIMEOUT
+    };
+    let request = tokio::time::timeout(header_timeout, read_request(&mut reader))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "request header timeout"))?;
     let mut stream = reader.into_inner();
     let Some(request) = request else {
         return Ok(());
@@ -270,15 +280,20 @@ async fn handle_connection(
     }
 
     if let Some(tok) = expected_token {
-        let query_ok = query
-            .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("token=")))
-            .is_some_and(|v| v == tok);
         let bearer_ok = auth_header
             .map(String::as_str)
             .and_then(|h| h.strip_prefix("Bearer "))
             .is_some_and(|v| v == tok);
-        if !query_ok && !bearer_ok {
-            write_simple_error(&mut stream, "401 Unauthorized", "unauthorized").await?;
+        // Query tokens remain supported because Virtax disk from-url can only fetch a URL.
+        let query_ok = query
+            .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("token=")))
+            .is_some_and(|v| v == tok);
+        if !bearer_ok && !query_ok {
+            write_timed(
+                &mut stream,
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\nunauthorized\n",
+            )
+            .await?;
             return Ok(());
         }
     }
@@ -292,8 +307,8 @@ async fn handle_connection(
                 let resp = format!(
                     "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total_size}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 );
-                stream.write_all(resp.as_bytes()).await?;
-                stream.flush().await?;
+                write_timed(&mut stream, resp.as_bytes()).await?;
+                flush_timed(&mut stream).await?;
                 return Ok(());
             }
         }
@@ -313,10 +328,10 @@ async fn handle_connection(
         );
     }
     headers.push_str("\r\n");
-    stream.write_all(headers.as_bytes()).await?;
+    write_timed(&mut stream, headers.as_bytes()).await?;
 
     if method == "HEAD" {
-        stream.flush().await?;
+        flush_timed(&mut stream).await?;
         stats.requests_completed.fetch_add(1, Ordering::Relaxed);
         return Ok(());
     }
@@ -328,7 +343,15 @@ async fn handle_connection(
                 (*offset, *len)
             }
         };
-        let entry_end = entry_start + entry_len;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "restore request deadline exceeded",
+            ));
+        }
+        let Some(entry_end) = entry_start.checked_add(entry_len) else {
+            return Err(std::io::Error::other("manifest extent offset overflow"));
+        };
         if entry_end <= start || entry_start >= end_exclusive {
             continue;
         }
@@ -343,7 +366,7 @@ async fn handle_connection(
                 let mut rem = slice_len;
                 while rem > 0 {
                     let n = (rem as usize).min(zero_buf.len());
-                    stream.write_all(&zero_buf[..n]).await?;
+                    write_timed(&mut stream, &zero_buf[..n]).await?;
                     stats.bytes_served.fetch_add(n as u64, Ordering::Relaxed);
                     rem -= n as u64;
                 }
@@ -355,16 +378,39 @@ async fn handle_connection(
                     .await
                     .map_err(|e| std::io::Error::other(e.to_string()))?
                     .map_err(|e| std::io::Error::other(e.to_string()))?;
-                let slice = &raw[inner_offset..inner_offset + slice_len as usize];
-                stream.write_all(slice).await?;
+                if raw.len() as u64 != entry_len {
+                    return Err(std::io::Error::other(format!(
+                        "chunk length {} does not match manifest length {entry_len}",
+                        raw.len()
+                    )));
+                }
+                let end = inner_offset.saturating_add(slice_len as usize);
+                let Some(slice) = raw.get(inner_offset..end) else {
+                    return Err(std::io::Error::other(
+                        "chunk slice is outside decompressed data",
+                    ));
+                };
+                write_timed(&mut stream, slice).await?;
                 stats.bytes_served.fetch_add(slice_len, Ordering::Relaxed);
             }
         }
     }
 
-    stream.flush().await?;
+    flush_timed(&mut stream).await?;
     stats.requests_completed.fetch_add(1, Ordering::Relaxed);
     Ok(())
+}
+
+async fn write_timed(stream: &mut TcpStream, buf: &[u8]) -> std::io::Result<()> {
+    tokio::time::timeout(WRITE_TIMEOUT, stream.write_all(buf))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "response write timeout"))?
+}
+
+async fn flush_timed(stream: &mut TcpStream) -> std::io::Result<()> {
+    tokio::time::timeout(WRITE_TIMEOUT, stream.flush())
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "response flush timeout"))?
 }
 
 async fn write_simple_error(
@@ -377,8 +423,8 @@ async fn write_simple_error(
         "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    stream.write_all(resp.as_bytes()).await?;
-    stream.flush().await
+    write_timed(stream, resp.as_bytes()).await?;
+    flush_timed(stream).await
 }
 
 fn parse_byte_range(header: &str, total_size: u64) -> Option<(u64, u64)> {

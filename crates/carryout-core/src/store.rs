@@ -3,7 +3,7 @@
 use crate::chunker::{ChunkConfig, chunk_bytes, compress_chunk, decompress_chunk, is_all_zero};
 use crate::manifest::{
     BackupStats, ExtentEntry, MANIFEST_VERSION, QuiesceRecord, RepoSummary, SnapshotManifest,
-    VirtaxPointMetadata,
+    VirtaxPointMetadata, validate_manifest,
 };
 use crate::sparse::{FileExtent, hash_file_blake3, scan_sparse_extents};
 use crate::{CoreError, Result};
@@ -12,6 +12,7 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 /// Window size for reading large data extents without holding huge disks in RAM.
@@ -52,6 +53,14 @@ pub struct VerifyReport {
     pub logical_size: u64,
     pub image_blake3: String,
     pub ok: bool,
+}
+
+struct ChunkStatsMut<'a> {
+    new_chunks: &'a mut u64,
+    deduped_chunks: &'a mut u64,
+    new_raw_bytes: &'a mut u64,
+    deduped_raw_bytes: &'a mut u64,
+    new_compressed_bytes: &'a mut u64,
 }
 
 /// On-disk content-addressed repository store.
@@ -109,6 +118,16 @@ impl RepoStore {
 
     /// Back up a sparse raw disk image at `source` into the repository.
     pub fn backup_file(&self, source: &Path, opts: BackupOptions) -> Result<SnapshotManifest> {
+        self.backup_file_cancellable(source, opts, None)
+    }
+
+    /// Same as [`Self::backup_file`], but stops between chunks when `cancel` is set.
+    pub fn backup_file_cancellable(
+        &self,
+        source: &Path,
+        opts: BackupOptions,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<SnapshotManifest> {
         let started = Instant::now();
         check_zstd_level(opts.chunk_config.zstd_level)?;
         let mut file = File::open(source).map_err(|e| {
@@ -167,21 +186,23 @@ impl RepoStore {
                             effective_data_bytes += chunk_len;
                             total_chunks += 1;
 
-                            let path = self.chunk_path(&chunk.blake3_hex);
-                            let compressed_len = if path.exists() {
-                                deduped_chunks += 1;
-                                deduped_raw_bytes += chunk_len;
-                                fs::metadata(&path)?.len()
-                            } else {
-                                let compressed =
-                                    compress_chunk(chunk.data, opts.chunk_config.zstd_level)?;
-                                let clen = compressed.len() as u64;
-                                Self::write_chunk_atomic(&path, &compressed)?;
-                                new_chunks += 1;
-                                new_raw_bytes += chunk_len;
-                                new_compressed_bytes += clen;
-                                clen
-                            };
+                            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                                return Err(CoreError::Interrupted("backup cancelled".to_owned()));
+                            }
+
+                            let compressed_len = self.store_or_reuse_chunk(
+                                chunk.data,
+                                &chunk.blake3_hex,
+                                opts.chunk_config.zstd_level,
+                                &mut ChunkStatsMut {
+                                    new_chunks: &mut new_chunks,
+                                    deduped_chunks: &mut deduped_chunks,
+                                    new_raw_bytes: &mut new_raw_bytes,
+                                    deduped_raw_bytes: &mut deduped_raw_bytes,
+                                    new_compressed_bytes: &mut new_compressed_bytes,
+                                },
+                                chunk_len,
+                            )?;
 
                             entries.push(ExtentEntry::Chunk {
                                 offset: chunk_offset,
@@ -224,8 +245,8 @@ impl RepoStore {
         let created_at = Utc::now();
         let id = format!(
             "snp_{}_{}",
-            created_at.format("%Y%m%dT%H%M%S%3fZ"),
-            &image_blake3[..8]
+            created_at.format("%Y%m%dT%H%M%S%9fZ"),
+            &image_blake3[..12]
         );
 
         let manifest = SnapshotManifest {
@@ -265,8 +286,53 @@ impl RepoStore {
         Ok(manifest)
     }
 
-    fn write_chunk_atomic(path: &Path, compressed: &[u8]) -> Result<()> {
-        write_private_atomic(path, compressed)
+    fn store_or_reuse_chunk(
+        &self,
+        data: &[u8],
+        blake3_hex: &str,
+        zstd_level: i32,
+        stats: &mut ChunkStatsMut<'_>,
+        chunk_len: u64,
+    ) -> Result<u64> {
+        let path = self.chunk_path(blake3_hex);
+        if path.exists() {
+            match self.read_chunk(blake3_hex) {
+                Ok(existing) if existing == data => {
+                    *stats.deduped_chunks += 1;
+                    *stats.deduped_raw_bytes += chunk_len;
+                    return Ok(fs::metadata(&path)?.len());
+                }
+                Ok(_) | Err(_) => {
+                    // Damaged or mismatched chunk: rewrite it from the live bytes.
+                }
+            }
+        }
+        let compressed = compress_chunk(data, zstd_level)?;
+        let clen = compressed.len() as u64;
+        self.write_chunk_checked(&path, &compressed, blake3_hex, data)?;
+        *stats.new_chunks += 1;
+        *stats.new_raw_bytes += chunk_len;
+        *stats.new_compressed_bytes += clen;
+        Ok(clen)
+    }
+
+    fn write_chunk_checked(
+        &self,
+        path: &Path,
+        compressed: &[u8],
+        blake3_hex: &str,
+        expected: &[u8],
+    ) -> Result<()> {
+        match write_private_atomic_noclobber(path, compressed) {
+            Ok(()) => Ok(()),
+            Err(CoreError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                match self.read_chunk(blake3_hex) {
+                    Ok(existing) if existing == expected => Ok(()),
+                    _ => write_private_atomic(path, compressed),
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn save_manifest(&self, manifest: &SnapshotManifest) -> Result<()> {
@@ -291,25 +357,55 @@ impl RepoStore {
         Ok(())
     }
 
-    /// Load a snapshot manifest by id (or by exact snapshot name if unique).
+    fn parse_manifest_file(path: &Path) -> Result<SnapshotManifest> {
+        let bytes = fs::read(path).map_err(|e| {
+            CoreError::Io(std::io::Error::new(
+                e.kind(),
+                format!("{}: {e}", path.display()),
+            ))
+        })?;
+        let manifest: SnapshotManifest = serde_json::from_slice(&bytes)
+            .map_err(|e| CoreError::InvalidManifest(format!("{}: {e}", path.display())))?;
+        validate_manifest(&manifest)
+            .map_err(|e| CoreError::InvalidManifest(format!("{}: {e}", path.display())))?;
+        Ok(manifest)
+    }
+
+    /// Load a snapshot manifest by id (or by snapshot name).
+    ///
+    /// When several snapshots share a name, the newest one is returned.
     pub fn load_manifest(&self, id_or_name: &str) -> Result<SnapshotManifest> {
         let direct = self.manifest_path(id_or_name);
         if direct.exists() {
-            let bytes = fs::read(direct)?;
-            return Ok(serde_json::from_slice(&bytes)?);
+            return Self::parse_manifest_file(&direct);
         }
-        let mut matches: Vec<SnapshotManifest> = self
-            .list_snapshots()?
-            .into_iter()
-            .filter(|m| m.name == id_or_name || m.id.starts_with(id_or_name))
+        let snapshots = self.list_snapshots()?;
+        let name_matches: Vec<&SnapshotManifest> =
+            snapshots.iter().filter(|m| m.name == id_or_name).collect();
+        if let Some(newest) = name_matches.first() {
+            return Ok((*newest).clone());
+        }
+        let prefix_matches: Vec<&SnapshotManifest> = snapshots
+            .iter()
+            .filter(|m| m.id.starts_with(id_or_name))
             .collect();
-        if matches.len() == 1 {
-            return Ok(matches.remove(0));
+        match prefix_matches.as_slice() {
+            [one] => Ok((*one).clone()),
+            [] => Err(CoreError::SnapshotNotFound(id_or_name.to_owned())),
+            many => {
+                let ids: Vec<&str> = many.iter().map(|m| m.id.as_str()).collect();
+                Err(CoreError::InvalidArgument(format!(
+                    "snapshot prefix '{id_or_name}' matches multiple IDs: {}",
+                    ids.join(", ")
+                )))
+            }
         }
-        Err(CoreError::SnapshotNotFound(id_or_name.to_owned()))
     }
 
     /// List all snapshots sorted newest-first.
+    ///
+    /// A damaged manifest is skipped with a warning that names the file, so one
+    /// bad file cannot hide every other snapshot.
     pub fn list_snapshots(&self) -> Result<Vec<SnapshotManifest>> {
         let dir = self.root.join("manifests");
         let mut out = Vec::new();
@@ -317,9 +413,12 @@ impl RepoStore {
             let entry = entry?;
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) == Some("json") {
-                let bytes = fs::read(&path)?;
-                let manifest: SnapshotManifest = serde_json::from_slice(&bytes)?;
-                out.push(manifest);
+                match Self::parse_manifest_file(&path) {
+                    Ok(manifest) => out.push(manifest),
+                    Err(e) => {
+                        eprintln!("warning: skipping damaged manifest {}: {e}", path.display());
+                    }
+                }
             }
         }
         out.sort_by_key(|a| std::cmp::Reverse(a.created_at));
@@ -353,6 +452,7 @@ impl RepoStore {
         verify_full_hash: bool,
     ) -> Result<SnapshotManifest> {
         let manifest = self.load_manifest(snapshot_id)?;
+        validate_manifest(&manifest)?;
         let exists_error = || {
             CoreError::InvalidArgument(format!(
                 "restore destination {} already exists; choose a new output path",
@@ -391,6 +491,17 @@ impl RepoStore {
                             actual: format!("len={}", raw.len()),
                         });
                     }
+                    let end = offset.checked_add(*len).ok_or_else(|| {
+                        CoreError::InvalidManifest(format!(
+                            "chunk offset {offset} + len {len} overflows"
+                        ))
+                    })?;
+                    if end > manifest.logical_size {
+                        return Err(CoreError::InvalidManifest(format!(
+                            "chunk at {offset} ends at {end}, past logical size {}",
+                            manifest.logical_size
+                        )));
+                    }
                     file.seek(SeekFrom::Start(*offset))?;
                     file.write_all(&raw)?;
                 }
@@ -422,6 +533,7 @@ impl RepoStore {
     /// Verify every chunk referenced by `snapshot_id` and recompute the full-image BLAKE3 hash.
     pub fn verify_snapshot(&self, snapshot_id: &str) -> Result<VerifyReport> {
         let manifest = self.load_manifest(snapshot_id)?;
+        validate_manifest(&manifest)?;
         let mut seen = HashSet::new();
         let mut total_chunks = 0usize;
         let mut image_hasher = blake3::Hasher::new();
@@ -432,9 +544,15 @@ impl RepoStore {
                 ExtentEntry::Hole { len, .. } => {
                     hash_zeros(&mut image_hasher, *len, &zero_buf);
                 }
-                ExtentEntry::Chunk { blake3, .. } => {
+                ExtentEntry::Chunk { blake3, len, .. } => {
                     total_chunks += 1;
                     let raw = self.read_chunk(blake3)?;
+                    if raw.len() as u64 != *len {
+                        return Err(CoreError::ChunkCorrupted {
+                            expected: format!("len={len}"),
+                            actual: format!("len={}", raw.len()),
+                        });
+                    }
                     image_hasher.update(&raw);
                     seen.insert(blake3.clone());
                 }
@@ -554,6 +672,17 @@ fn write_private_atomic(path: &Path, data: &[u8]) -> Result<()> {
     tmp.write_all(data)?;
     tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|e| CoreError::Io(e.error))?;
+    Ok(())
+}
+
+fn write_private_atomic_noclobber(path: &Path, data: &[u8]) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    create_private_dir(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(data)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(path)
+        .map_err(|e| CoreError::Io(e.error))?;
     Ok(())
 }
 
