@@ -210,6 +210,13 @@ fn virtax_commands_report_missing_credentials() {
     ok(&run(&[
         "backup", "--repo", r, "--image", i, "--name", "local",
     ]));
+    let again = run(&["backup", "--repo", r, "--image", i, "--name", "local-again"]);
+    ok(&again);
+    let summary = String::from_utf8_lossy(&again.stdout);
+    assert!(
+        summary.contains("no new data"),
+        "unchanged backup summary: {summary}"
+    );
     let restore = run(&[
         "restore",
         "--repo",

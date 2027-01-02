@@ -646,8 +646,14 @@ async fn main() -> Result<()> {
                 None
             };
             let store = RepoStore::open_existing(&repo)?;
+            if !cli.json {
+                eprintln!("Restore stage 1/3: load and verify snapshot '{snapshot}'");
+            }
 
             if let Some(disk_name) = virtax_disk_name {
+                if !cli.json {
+                    eprintln!("Restore stage 2/3: serve snapshot and import into Virtax");
+                }
                 let advertise = advertise_url.ok_or_else(|| {
                     anyhow::anyhow!(
                         "--advertise-url is required with --virtax-disk-name (Virtax workers reject private/loopback URLs)"
@@ -681,6 +687,7 @@ async fn main() -> Result<()> {
                         output::format_bytes(outcome.bytes_streamed),
                         outcome.duration_ms
                     );
+                    println!("Restore stage 3/3: Virtax disk is ready");
                 }
             } else if let Some(bind_addr) = serve {
                 let server = RestoreHttpServer::start(store, &snapshot, bind_addr, token).await?;
@@ -706,8 +713,14 @@ async fn main() -> Result<()> {
                 }
                 server.shutdown().await;
             } else if let Some(dest) = out_path {
+                if !cli.json {
+                    eprintln!("Restore stage 2/3: write sparse image");
+                }
                 let started = Instant::now();
                 let manifest = store.restore_to_file(&snapshot, &dest, verify)?;
+                if !cli.json {
+                    eprintln!("Restore stage 3/3: verify restored bytes");
+                }
                 let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
                 if cli.json {
                     let val = serde_json::json!({

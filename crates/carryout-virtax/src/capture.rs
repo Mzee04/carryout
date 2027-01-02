@@ -109,18 +109,24 @@ pub async fn capture_machine_point(
     let (point_handle_id, quiesce_record) = if let Some(qcfg) = quiesce {
         let runner = VirtaxExecQuiesce::new(client.clone(), machine_id.clone());
         let name_owned = point_name.to_owned();
+        let captured_id = std::sync::Arc::new(std::sync::Mutex::new(None::<virtax::PointId>));
+        let captured_id_for_hook = std::sync::Arc::clone(&captured_id);
         let (pt, rec) = with_quiesce(&runner, qcfg, || async {
-            client
+            let pt = client
                 .machine(machine_id)
                 .capture()
                 .name(name_owned)
                 .await
-                .map_err(|e| CoreError::QuiesceFailed(format!("point capture failed: {e}")))
+                .map_err(|e| CoreError::QuiesceFailed(format!("point capture failed: {e}")))?;
+            *captured_id_for_hook.lock().expect("point id lock") = Some(pt.id.clone());
+            Ok(pt)
         })
         .await
         .map_err(|e| {
-            VirtaxError::CaptureFailed(format!(
-                "{e} (if a point was created it is retained; check vx point list)"
+            let point = captured_id.lock().ok().and_then(|g| g.clone());
+            VirtaxError::CaptureFailed(capture_error_with_point(
+                &e.to_string(),
+                point.as_ref().map(ToString::to_string).as_deref(),
             ))
         })?;
         (pt.id, Some(rec))
@@ -236,4 +242,24 @@ pub fn point_disk_metadata(point: &Point, block_name: Option<&str>) -> Result<Vi
         labels: point.labels.clone(),
         tags: point.tags.clone(),
     })
+}
+
+/// Format a capture/unquiesce failure so a created point is named.
+pub fn capture_error_with_point(err: &str, point_id: Option<&str>) -> String {
+    match point_id {
+        Some(id) => format!("{err}; Virtax point {id} was created and is retained"),
+        None => err.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::capture_error_with_point;
+
+    #[test]
+    fn unquiesce_failure_names_created_point() {
+        let msg =
+            capture_error_with_point("post-capture unquiesce hook exited with 7", Some("pnt_abc"));
+        assert!(msg.contains("pnt_abc"), "{msg}");
+    }
 }

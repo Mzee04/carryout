@@ -128,6 +128,45 @@ fn concurrent_backups_reuse_only_verified_chunks() {
 }
 
 #[test]
+fn manifests_are_zstd_and_legacy_json_still_loads() {
+    let tmp = tempdir().unwrap();
+    let store = RepoStore::open(tmp.path().join("repo")).unwrap();
+    let img = tmp.path().join("disk.raw");
+    fs::write(&img, b"manifest-bytes").unwrap();
+    let snap = store.backup_file(&img, BackupOptions::default()).unwrap();
+    assert!(store.manifest_zst_path(&snap.id).exists());
+    assert!(!store.manifest_path(&snap.id).exists());
+
+    let legacy = store.manifest_path("snp_legacy");
+    let mut old = snap.clone();
+    old.id = "snp_legacy".to_owned();
+    old.name = "legacy".to_owned();
+    fs::write(&legacy, serde_json::to_vec_pretty(&old).unwrap()).unwrap();
+    let loaded = store.load_manifest("legacy").unwrap();
+    assert_eq!(loaded.id, "snp_legacy");
+}
+
+#[test]
+fn unchanged_backup_reports_no_new_data_ratio() {
+    let tmp = tempdir().unwrap();
+    let store = RepoStore::open(tmp.path().join("repo")).unwrap();
+    let img = tmp.path().join("disk.raw");
+    fs::write(&img, vec![9u8; 128 * 1024]).unwrap();
+    store.backup_file(&img, BackupOptions::default()).unwrap();
+    let again = store
+        .backup_file(
+            &img,
+            BackupOptions {
+                name: "again".to_owned(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(again.stats.new_raw_bytes, 0);
+    assert_eq!(again.stats.dedupe_ratio, 1.0);
+}
+
+#[test]
 fn damaged_manifest_is_skipped_and_named() {
     let tmp = tempdir().unwrap();
     let store = RepoStore::open(tmp.path().join("repo")).unwrap();

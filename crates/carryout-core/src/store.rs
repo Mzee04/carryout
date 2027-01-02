@@ -116,6 +116,12 @@ impl RepoStore {
             .join(format!("{snapshot_id}.json"))
     }
 
+    pub fn manifest_zst_path(&self, snapshot_id: &str) -> PathBuf {
+        self.root
+            .join("manifests")
+            .join(format!("{snapshot_id}.json.zst"))
+    }
+
     /// Back up a sparse raw disk image at `source` into the repository.
     pub fn backup_file(&self, source: &Path, opts: BackupOptions) -> Result<SnapshotManifest> {
         self.backup_file_cancellable(source, opts, None)
@@ -233,10 +239,8 @@ impl RepoStore {
         let duration_secs = duration_ms as f64 / 1000.0;
         let throughput_mib_per_sec =
             (layout.logical_size as f64 / (1024.0 * 1024.0)) / duration_secs;
-        let dedupe_ratio = if effective_data_bytes == 0 {
+        let dedupe_ratio = if new_raw_bytes == 0 {
             1.0
-        } else if new_raw_bytes == 0 {
-            effective_data_bytes as f64
         } else {
             effective_data_bytes as f64 / new_raw_bytes as f64
         };
@@ -336,9 +340,15 @@ impl RepoStore {
     }
 
     fn save_manifest(&self, manifest: &SnapshotManifest) -> Result<()> {
-        let path = self.manifest_path(&manifest.id);
-        let json = serde_json::to_vec_pretty(manifest)?;
-        write_private_atomic(&path, &json)
+        let path = self.manifest_zst_path(&manifest.id);
+        let json = serde_json::to_vec(manifest)?;
+        let compressed = zstd::stream::encode_all(std::io::Cursor::new(json), 3)?;
+        write_private_atomic(&path, &compressed)?;
+        let legacy = self.manifest_path(&manifest.id);
+        if legacy.exists() {
+            fs::remove_file(legacy)?;
+        }
+        Ok(())
     }
 
     /// Add the completed local quiesce record to a newly stored snapshot.
@@ -353,7 +363,14 @@ impl RepoStore {
 
     /// Remove the manifest of a snapshot that could not be completed.
     pub fn discard_snapshot(&self, id: &str) -> Result<()> {
-        fs::remove_file(self.manifest_path(id))?;
+        let json = self.manifest_path(id);
+        let zst = self.manifest_zst_path(id);
+        if json.exists() {
+            fs::remove_file(json)?;
+        }
+        if zst.exists() {
+            fs::remove_file(zst)?;
+        }
         Ok(())
     }
 
@@ -364,19 +381,37 @@ impl RepoStore {
                 format!("{}: {e}", path.display()),
             ))
         })?;
-        let manifest: SnapshotManifest = serde_json::from_slice(&bytes)
+        let json = if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".json.zst"))
+        {
+            zstd::stream::decode_all(std::io::Cursor::new(bytes))
+                .map_err(|e| CoreError::InvalidManifest(format!("{}: {e}", path.display())))?
+        } else {
+            bytes
+        };
+        let manifest: SnapshotManifest = serde_json::from_slice(&json)
             .map_err(|e| CoreError::InvalidManifest(format!("{}: {e}", path.display())))?;
         validate_manifest(&manifest)
             .map_err(|e| CoreError::InvalidManifest(format!("{}: {e}", path.display())))?;
         Ok(manifest)
     }
 
+    fn find_manifest_file(&self, snapshot_id: &str) -> Option<PathBuf> {
+        let zst = self.manifest_zst_path(snapshot_id);
+        if zst.exists() {
+            return Some(zst);
+        }
+        let json = self.manifest_path(snapshot_id);
+        json.exists().then_some(json)
+    }
+
     /// Load a snapshot manifest by id (or by snapshot name).
     ///
     /// When several snapshots share a name, the newest one is returned.
     pub fn load_manifest(&self, id_or_name: &str) -> Result<SnapshotManifest> {
-        let direct = self.manifest_path(id_or_name);
-        if direct.exists() {
+        if let Some(direct) = self.find_manifest_file(id_or_name) {
             return Self::parse_manifest_file(&direct);
         }
         let snapshots = self.list_snapshots()?;
@@ -412,7 +447,10 @@ impl RepoStore {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("json") {
+            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if Path::new(name).extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("json") || ext.eq_ignore_ascii_case("zst")
+            }) {
                 match Self::parse_manifest_file(&path) {
                     Ok(manifest) => out.push(manifest),
                     Err(e) => {

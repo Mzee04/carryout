@@ -23,6 +23,7 @@ RESTORE_PORT="${RESTORE_PORT:-18080}"
 
 mkdir -p "$OUT_DIR/logs" "$OUT_DIR/images" "$OUT_DIR/repo"
 LOG="$OUT_DIR/logs/e2e.log"
+exec 3>&1
 exec > >(tee -a "$LOG") 2>&1
 
 step() { printf '\n======== %s ========\n' "$*"; }
@@ -191,7 +192,8 @@ timeout 25m ./virtax-install up cluster.toml | tee "$OUT_DIR/logs/up.log"
 
 export VIRTAX_API="$CARD_IP"
 VIRTAX_API_KEY="$(cat .virtax-state/api-key)"
-echo "::add-mask::$VIRTAX_API_KEY"
+# Mask in the Actions log without writing the key into the uploaded e2e log.
+echo "::add-mask::$VIRTAX_API_KEY" >&3
 export VIRTAX_API_KEY
 "$VX" node list | tee "$OUT_DIR/logs/nodes.txt"
 "$VX" cluster version | tee "$OUT_DIR/logs/cluster-version.txt" || true
@@ -477,6 +479,10 @@ with open(path, "w") as f:
     f.write("\n")
 print(json.dumps(results, indent=2))
 PY
+
+if [ -n "${VIRTAX_API_KEY-}" ]; then
+  find "$OUT_DIR" -type f -print0 | xargs -0 sed -i "s/${VIRTAX_API_KEY}/[REDACTED]/g" || true
+fi
 
 step "REAL VIRTAX E2E PASS"
 echo "results: $OUT_DIR/results.json"

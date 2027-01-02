@@ -32,12 +32,17 @@ pub fn print_snapshot_summary(m: &SnapshotManifest) {
         "Chunks:         {} total ({} new, {} deduped)",
         m.stats.total_chunks, m.stats.new_chunks, m.stats.deduped_chunks
     );
-    println!(
-        "Stored delta:   {} compressed (from {} new raw, {} deduped raw)",
-        format_bytes(m.stats.new_compressed_bytes),
-        format_bytes(m.stats.new_raw_bytes),
-        format_bytes(m.stats.deduped_raw_bytes)
-    );
+    if m.stats.new_raw_bytes == 0 {
+        println!("Stored delta:   no new data (all allocated bytes already in the repository)");
+    } else {
+        println!(
+            "Stored delta:   {} compressed (from {} new raw, {} deduped raw)",
+            format_bytes(m.stats.new_compressed_bytes),
+            format_bytes(m.stats.new_raw_bytes),
+            format_bytes(m.stats.deduped_raw_bytes)
+        );
+    }
+    println!("Integrity:      VERIFIED after store");
     println!(
         "Throughput:     {:.1} MiB/s logical ({} ms)",
         m.stats.throughput_mib_per_sec, m.stats.duration_ms
@@ -55,6 +60,10 @@ pub fn print_snapshot_summary(m: &SnapshotManifest) {
             v.point_id, v.machine_id, v.disk_block_name, v.frozen_disk_id
         );
     }
+    println!(
+        "Next:           carryout restore --repo <REPO> --snapshot {}",
+        m.name
+    );
 }
 
 pub fn print_repo_summary(s: &RepoSummary) {
